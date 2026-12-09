@@ -1,5 +1,5 @@
 """Валидация «грязных» JSON-ответов LLM."""
-from scraper.ai.client import find_json_object, parse_llm_json
+from scraper.ai.client import GigaChatJSON, find_json_object, parse_llm_json
 from scraper.ai.schemas import MATERIAL_TYPE_TO_DB, MaterialClassification, TeacherProfileLLM
 
 
@@ -98,3 +98,24 @@ def test_material_classification_repairs_dirty_keys():
     )
     assert parsed.is_educational is True
     assert parsed.clean_title == "Методичка по физике"
+
+
+def test_material_type_supports_homework_and_coursework():
+    """Расширенные типы: ДЗ и курсовая (валидация + маппинг в materials.type)."""
+    homework = MaterialClassification.model_validate({"material_type": "Домашнее задание"})
+    assert homework.material_type == "дз"
+    assert MATERIAL_TYPE_TO_DB["дз"] == "other"
+
+    coursework = MaterialClassification.model_validate({"material_type": "Курсовая работа"})
+    assert coursework.material_type == "курсовая"
+    assert MATERIAL_TYPE_TO_DB["курсовая"] == "report"
+
+    project = MaterialClassification.model_validate({"material_type": "курсовой проект"})
+    assert project.material_type == "курсовая"
+
+
+def test_deepseek_json_mode_always_mentions_json():
+    """DeepSeek c response_format=json_object требует слово `json` в промпте (иначе HTTP 400)."""
+    assert "json" in GigaChatJSON._ensure_json_word("system", "пользовательский текст").lower()
+    # Если JSON уже упомянут в системном промпте — текст пользователя не меняется.
+    assert GigaChatJSON._ensure_json_word("Верни JSON-объект", "user") == "user"

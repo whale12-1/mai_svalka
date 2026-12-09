@@ -2,6 +2,9 @@
 
 Запуск: docker compose exec backend python -m tests.test_teacher_detect
 Не импортирует ai_service (torch) — только SQLAlchemy и teacher_context.
+
+Тест НЕ удаляет чужие записи: если «Чечиков» уже есть в БД (после
+`python -m scraper selftest`), он используется как есть, остаётся на месте.
 """
 import asyncio
 
@@ -10,12 +13,15 @@ from sqlalchemy import text
 from app.db import SessionLocal
 from app.services.teacher_context import detect_teachers, surname_stems
 
+SURNAME = "чечиков"
+FULL_NAME = "Чечиков Александр Борисович"
+
 POSITIVE_CASES = [
-    "как сдать лабу чечекову",
-    "что спрашивает у чечекова",
-    "с чечековым на экзамене",
-    "Чечеков А.Б. базы данных",
-    "чечеков",
+    "как сдать лабу чечикову",
+    "что спрашивает у чечикова",
+    "с чечиковым на экзамене",
+    "Чечиков А.Б. базы данных",
+    "чечиков",
 ]
 NEGATIVE_CASES = [
     "как сдать лабу по матану",
@@ -26,10 +32,10 @@ NEGATIVE_CASES = [
 def check_stems() -> bool:
     ok = True
     expectations = {
-        "чечекову": "чечеков",
-        "чечекова": "чечеков",
-        "чечековым": "чечеков",
-        "чечеков": "чечеков",
+        "чечикову": "чечиков",
+        "чечикова": "чечиков",
+        "чечиковым": "чечиков",
+        "чечиков": "чечиков",
         "звереву": "зверев",
     }
     for word, expected in expectations.items():
@@ -40,27 +46,44 @@ def check_stems() -> bool:
     return ok
 
 
-async def main() -> int:
-    ok = check_stems()
-    created_id = None
+async def _ensure_teacher(db) -> tuple[int | None, bool]:
+    """Возвращает (id преподавателя, создан_ли_он_этим_тестом).
 
-    async with SessionLocal() as db:
+    Дубликат не создаём (ON CONFLICT DO NOTHING) и не перезаписываем существующую запись.
+    """
+    inserted = (
         await db.execute(
             text(
                 """
                 INSERT INTO teachers (full_name, surname, normalized_name, reviews_count, subjects_json)
-                VALUES ('Чечеков Александр Борисович', 'чечеков', 'чечеков аб', 2, '["Базы данных"]'::jsonb)
+                VALUES (:full_name, :surname, 'чечиков аб', 2, '["Базы данных"]'::jsonb)
                 ON CONFLICT DO NOTHING
+                RETURNING id
                 """
-            )
+            ),
+            {"full_name": FULL_NAME, "surname": SURNAME},
         )
-        await db.commit()
-        row = (
-            await db.execute(
-                text("SELECT id FROM teachers WHERE surname = 'чечеков' ORDER BY id LIMIT 1")
-            )
-        ).first()
-        created_id = row[0] if row else None
+    ).first()
+    await db.commit()
+    if inserted:
+        return inserted[0], True
+
+    row = (
+        await db.execute(
+            text("SELECT id FROM teachers WHERE surname = :surname ORDER BY id LIMIT 1"),
+            {"surname": SURNAME},
+        )
+    ).first()
+    return (row[0] if row else None), False
+
+
+async def main() -> int:
+    ok = check_stems()
+    created_id = None
+    created_by_test = False
+
+    async with SessionLocal() as db:
+        created_id, created_by_test = await _ensure_teacher(db)
 
         if created_id is None:
             print("FAIL: не удалось подготовить тестового преподавателя")
@@ -82,10 +105,14 @@ async def main() -> int:
                 ok = False
             print(f"{status} detect_teachers('{query}') -> {ids} (ожидалось [])")
 
-        await db.execute(
-            text("DELETE FROM teachers WHERE id = :id AND surname = 'чечеков'"), {"id": created_id}
-        )
-        await db.commit()
+        if created_by_test:
+            await db.execute(
+                text("DELETE FROM teachers WHERE id = :id AND surname = 'чечиков'"),
+                {"id": created_id},
+            )
+            await db.commit()
+        else:
+            print(f"NOTE: преподаватель id={created_id} уже был в БД — оставлен без изменений")
 
     print("РЕЗУЛЬТАТ:", "OK" if ok else "FAIL")
     return 0 if ok else 2

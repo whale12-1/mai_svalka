@@ -1,5 +1,50 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — DeepSeek как основной LLM, named volume `hf_cache`, типы `дз`/`курсовая`
+
+Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**.
+
+### Инфраструктура
+| Файл | Что именно |
+|---|---|
+| `docker-compose.yml` | `backend` и `worker` монтируют `hf_cache:/root/.cache/huggingface`; том объявлен с `name: mai_svalka_hf_cache` |
+| `.env` | добавлены `LLM_PROVIDER=deepseek`, `DEEPSEEK_API_KEY` (значение только здесь), `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL`; существующие ключи не тронуты |
+| `.env.example` | шаблоны `LLM_PROVIDER=gigachat`, `DEEPSEEK_API_KEY=` (пусто), `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL` |
+| `docs/01_ARCHITECTURE.md` | §1 том `hf_cache`, новый §2.4 про LLM-провайдера, переписан §4 (перенос кэша) |
+
+### Backend
+| Файл | Что именно |
+|---|---|
+| `backend/app/llm_client.py` | **новый** лёгкий клиент без torch: `deepseek_chat`/`deepseek_chat_sync` на httpx, retry на таймауты и `429/5xx`, откат на GigaChat, `Authorization` не логируется |
+| `backend/app/config.py` | `llm_provider`, `deepseek_api_key`, `deepseek_base_url`, `deepseek_model`, `deepseek_timeout` |
+| `backend/app/ai_service.py` | вызовы LLM через `llm_client` (`chat`/`chat_sync`); сигнатуры функций сохранены, ветка GigaChat — резерв |
+| `backend/app/routers/search.py` | заглушка в `/search/ai` только если пусты чанки **и** досье **и** статьи; реранкер выполняется только при наличии чанков |
+| `backend/tests/test_teacher_detect.py` | фамилия `Чечиков`; тест больше не удаляет чужую запись (`INSERT ... RETURNING id`, удаление только созданной) |
+
+### Scraper
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/settings.py` | `llm_mode` → `llm_provider`; `deepseek_api_key/base_url/model`; резолвинг `SCRAPER_LLM_MODE` → `LLM_PROVIDER` → `gigachat` |
+| `scraper/scraper/ai/client.py` | провайдер DeepSeek через httpx: `response_format={"type":"json_object"}`, `temperature=0.0`, гарантия слова `json` в промпте |
+| `scraper/scraper/ai/schemas.py` | `MaterialType += дз, курсовая`; алиасы («домашка», «курсовая работа»…); маппинг `дз→other`, `курсовая→report` |
+| `scraper/scraper/ai/prompts.py` | новые типы в `CLASSIFIER_SCHEMA` + правила про ДЗ/курсовую |
+| `scraper/scraper/scheduler.py`, `scraper/scraper/__main__.py` | лог `llm_provider`; selftest форсирует `llm_provider="stub"` |
+| `scraper/fixtures/demo_site/teachers.html`, `scraper/tests/*` | `Чечеков` → `Чечиков` (фикстуры, адаптеры, дедуп, нормализация) |
+| `scraper/tests/test_llm_schemas.py` | +2 теста: типы `дз`/`курсовая`, гарантия слова `json` для DeepSeek |
+
+### Данные стенда
+* демо-преподаватель пересоздан `selftest`: `teachers.id=5` «Чечиков А.Б.» (`surname='чечиков'`),
+  старое «Чечеков» удалено вместе с отзывами (иначе `review_hash` не совпал бы и появились дубли);
+* досье id=5 заполнено через DeepSeek: `строгий теоретик`, `strictness_score=4.0`, 4 инструкции.
+
+### Исправленные проблемы
+1. Гонка при включении `hf_cache`: `up -d` стартовал раньше копирования → том наполняется **до**
+   пересоздания контейнеров.
+2. `docker cp > file` в PowerShell давал битый tar («Unexpected EOF») и терял симлинки HF-кэша →
+   перенос через detached `cmd` и нативный пайп `docker cp | docker cp` (Linux→Linux).
+3. `/search/ai` возвращал заглушку при пустой библиотеке чанков, даже когда есть досье/статьи.
+4. `test_teacher_detect` удалял реальную запись преподавателя (совпадение по фамилии).
+
 ## 2026-12-10 — Подсистема сбора знаний МАИ (scraper) + досье преподавателей
 
 Ветка: `feature/scraper`. Все изменения — в рабочем дереве, **коммиты не делались** (git read-only).

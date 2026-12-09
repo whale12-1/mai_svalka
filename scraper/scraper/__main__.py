@@ -134,7 +134,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
 
     settings = dataclasses.replace(
         get_settings(),
-        llm_mode="stub",
+        llm_provider="stub",
         allow_local_domains=True,
         delay_min=0.0,
         delay_max=0.05,

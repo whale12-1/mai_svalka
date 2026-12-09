@@ -21,6 +21,16 @@ class Settings(BaseSettings):
     # Подмешивать досье преподавателей в /search/ai.
     ai_teacher_context: bool = True
 
+    # --- LLM-провайдер: deepseek (основной) | gigachat (резерв) ---
+    # Смена значения подхватывается только после пересоздания контейнеров
+    # (docker compose up -d backend worker), поэтому кэш HF живёт в named volume hf_cache.
+    llm_provider: str = "gigachat"
+    deepseek_api_key: str | None = None
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-chat"
+    # Таймаут одного HTTP-запроса к DeepSeek (сек). GigaChat SDK таймаутит сам.
+    deepseek_timeout: float = 60.0
+
     class Config:
         env_file = ".env"
 

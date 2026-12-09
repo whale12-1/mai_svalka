@@ -41,13 +41,13 @@ def test_teacher_reviews_adapter_extracts_reviews():
 
     assert len(reviews) == 3
     first = reviews[0]
-    assert first.teacher_name == "Чечеков А.Б."
+    assert first.teacher_name == "Чечиков А.Б."
     assert first.rating == 4.5
     assert first.review_date is not None
     assert first.review_date.year == 2024
     assert first.department_code == "304"
     assert "SQL" in first.text
-    assert {r.teacher_name.split()[0] for r in reviews} == {"Чечеков", "Зверев"}
+    assert {r.teacher_name.split()[0] for r in reviews} == {"Чечиков", "Зверев"}
 
 
 def test_teacher_reviews_adapter_missing_selectors_is_safe():

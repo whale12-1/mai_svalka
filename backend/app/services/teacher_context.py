@@ -30,7 +30,7 @@ def normalize_token(value: str) -> str:
 
 
 def surname_stems(surname: str) -> set[str]:
-    """Основы фамилии для падежного поиска: «чечековым» → «чечеков» → «чечек»."""
+    """Основы фамилии для падежного поиска: «чечиковым» → «чечиков» → «чечек»."""
     surname = normalize_token(surname)
     if len(surname) < 2:
         return set()

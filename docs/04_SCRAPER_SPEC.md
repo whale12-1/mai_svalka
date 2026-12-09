@@ -102,13 +102,15 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
    на следующем тике (файл скачивается повторно потоком).
 
 Типы материалов → `materials.type`: конспект→lecture, лаба→lab, контрольная/типовик→test,
-билеты→exam, методичка/другое→other.
+билеты→exam, курсовая→report, методичка/дз/другое→other.
+Новые типы классификатора (`дз`, `курсовая`) распознаются и по алиасам: «домашнее задание»,
+«домашка», «курсовая работа», «курсовой проект», «курсовик».
 
 ## 5. Досье преподавателей
 
 1. Отзывы собираются адаптером `teacher_reviews`, `mai_official` добавляет ФИО/степень/кафедру.
-2. Entity Resolution: `Чечеков` + `Чечеков А.Б.` + `Чечеков Александр Борисович` → одна запись
-   (`surname='чечеков'`, `normalized_name='чечеков аб'`); порог слияния 0.86
+2. Entity Resolution: `Чечиков` + `Чечиков А.Б.` + `Чечиков Александр Борисович` → одна запись
+   (`surname='чечиков'`, `normalized_name='чечиков аб'`); порог слияния 0.86
    (инициалы + кафедра + похожесть строк).
 3. Когда `reviews_hash` меняется и отзывов ≥ `SCRAPER_MIN_REVIEWS` (3), планировщик запускает
    ИИ-профилировщик: `teaching_style`, `strictness_score`, `requirements_summary`, `exam_tips`,
@@ -123,8 +125,12 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 |---|---|---|
 | `SCRAPER_INGEST_TOKEN` | `dev-ingest-token` | токен `/internal/ingest/material` (общий с backend) |
 | `SCRAPER_INGEST_URL` | `http://backend:8000/internal/ingest/material` | адрес ингеста |
-| `SCRAPER_LLM_MODE` | `gigachat` | `stub` — детерминированные ответы для тестов |
-| `SCRAPER_LLM_MODEL` | `GigaChat-2` | модель |
+| `SCRAPER_LLM_MODE` | — (пусто) | явный override провайдера: `stub` — детерминированные ответы для тестов, `deepseek`/`gigachat` — принудительно |
+| `LLM_PROVIDER` | `gigachat` | общий провайдер LLM (`deepseek` основной, `gigachat` резерв); используется, если `SCRAPER_LLM_MODE` пуст |
+| `DEEPSEEK_API_KEY` | — | ключ DeepSeek (только в локальном `.env`, в репозиторий не попадает) |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | базовый URL OpenAI-совместимого API |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | модель DeepSeek |
+| `SCRAPER_LLM_MODEL` | по провайдеру | явный override модели (`GigaChat-2` / `deepseek-chat`) |
 | `SCRAPER_LLM_TIMEOUT` / `SCRAPER_LLM_RPS` | 60 / 0.5 | таймаут и троттлинг LLM |
 | `SCRAPER_DELAY_MIN` / `SCRAPER_DELAY_MAX` | 1.5 / 3.0 | пауза между запросами к домену |
 | `SCRAPER_MAX_FILE_MB` | 25 | лимит размера файла |

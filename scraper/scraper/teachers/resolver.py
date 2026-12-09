@@ -30,7 +30,7 @@ def _score(candidate: dict[str, Any], *, initials: str, normalized: str, departm
         else:
             score -= 0.2
     elif initials and not candidate_initials:
-        score += 0.55  # есть запись «Чечеков», пришло «Чечеков А.Б.» — обновляем её
+        score += 0.55  # есть запись «Чечиков», пришло «Чечиков А.Б.» — обновляем её
 
     if department_id and candidate.get("department_id") == department_id:
         score += 0.45
@@ -71,7 +71,7 @@ def _merge_payload(
         if merged != existing:
             updates["subjects_json"] = merged[:50]
 
-    # Повышаем точность ключа: «чечеков» → «чечеков аб»
+    # Повышаем точность ключа: «чечиков» → «чечиков аб»
     if initials and not _initials_of(candidate.get("normalized_name") or ""):
         updates["normalized_name"] = normalized
 

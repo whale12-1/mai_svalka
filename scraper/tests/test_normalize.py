@@ -3,29 +3,29 @@ from scraper.teachers.normalize import guess_department_code, normalize_fio
 
 
 def test_full_name_with_patronymic():
-    parts = normalize_fio("Чечеков Александр Борисович")
+    parts = normalize_fio("Чечиков Александр Борисович")
     assert parts is not None
-    assert parts.surname == "чечеков"
+    assert parts.surname == "чечиков"
     assert parts.initials == "аб"
-    assert parts.normalized_name == "чечеков аб"
+    assert parts.normalized_name == "чечиков аб"
 
 
 def test_initials_short_form():
-    parts = normalize_fio("Чечеков А.Б.")
-    assert parts.normalized_name == "чечеков аб"
+    parts = normalize_fio("Чечиков А.Б.")
+    assert parts.normalized_name == "чечиков аб"
 
 
 def test_initials_with_spaces_and_case():
-    parts = normalize_fio("  ЧЕЧЕКОВ А. Б.  ")
-    assert parts.surname == "чечеков"
+    parts = normalize_fio("  ЧЕЧИКОВ А. Б.  ")
+    assert parts.surname == "чечиков"
     assert parts.initials == "аб"
 
 
 def test_surname_only():
-    parts = normalize_fio("Чечеков")
-    assert parts.surname == "чечеков"
+    parts = normalize_fio("Чечиков")
+    assert parts.surname == "чечиков"
     assert parts.initials == ""
-    assert parts.normalized_name == "чечеков"
+    assert parts.normalized_name == "чечиков"
 
 
 def test_yo_normalization_and_titles():

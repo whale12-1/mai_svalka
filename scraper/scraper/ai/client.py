@@ -1,4 +1,4 @@
-"""Устойчивый JSON-клиент GigaChat: retry, таймаут, ремонт JSON, stub-режим."""
+"""Устойчивый JSON-клиент LLM (DeepSeek / GigaChat): retry, таймаут, ремонт JSON, stub-режим."""
 from __future__ import annotations
 
 import json
@@ -6,6 +6,8 @@ import random
 import time
 import uuid
 from typing import Any
+
+import httpx
 
 from ..logging_setup import get_logger
 from ..settings import Settings
@@ -59,16 +61,26 @@ def parse_llm_json(text: str) -> dict[str, Any] | None:
 
 
 class GigaChatJSON:
-    """Тонкая обёртка над SDK (без torch/локальных моделей)."""
+    """Тонкая обёртка над LLM (без torch/локальных моделей).
+
+    Имя класса сохранено ради обратной совместимости импортов; внутри поддерживаются
+    провайдеры `deepseek` (OpenAI-совместимый API через httpx) и `gigachat` (SDK).
+    """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._client = None
         self._last_call = 0.0
+        self._provider_logged = False
 
     @property
     def available(self) -> bool:
-        return self.settings.llm_mode != "stub" and bool(self.settings.gigachat_credentials)
+        provider = self.settings.llm_provider
+        if provider == "stub":
+            return False
+        if provider == "deepseek":
+            return bool(self.settings.deepseek_api_key)
+        return bool(self.settings.gigachat_credentials)
 
     def _get_client(self):
         if self._client is None:
@@ -92,6 +104,59 @@ class GigaChatJSON:
 
     def _call(self, system: str, user: str) -> str:
         self._throttle()
+        self._log_provider()
+        if self.settings.llm_provider == "deepseek":
+            return self._call_deepseek(system, user)
+        return self._call_gigachat(system, user)
+
+    def _log_provider(self) -> None:
+        if not self._provider_logged:
+            self._provider_logged = True
+            logger.info(
+                "LLM-провайдер: %s (модель %s)",
+                self.settings.llm_provider,
+                self.settings.llm_model,
+            )
+
+    @staticmethod
+    def _ensure_json_word(system: str, user: str) -> str:
+        """DeepSeek JSON-режим требует слово `json` в промпте (иначе HTTP 400)."""
+        if "json" in f"{system}\n{user}".lower():
+            return user
+        return f"{user}\n\nВерни ответ строго в формате JSON-объекта."
+
+    def _call_deepseek(self, system: str, user: str) -> str:
+        """OpenAI-совместимый вызов DeepSeek: строгий JSON-режим, temperature=0."""
+        url = f"{self.settings.deepseek_base_url.rstrip('/')}/chat/completions"
+        payload = {
+            "model": self.settings.llm_model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": self._ensure_json_word(system, user)},
+            ],
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "stream": False,
+        }
+        # Заголовок Authorization (ключ) не попадает ни в логи, ни в тексты ошибок.
+        headers = {
+            "Authorization": f"Bearer {self.settings.deepseek_api_key}",
+            "Content-Type": "application/json",
+        }
+        with httpx.Client(timeout=self.settings.llm_timeout) as client:
+            response = client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        choices = (response.json() or {}).get("choices") or []
+        if not choices:
+            raise RuntimeError("DeepSeek: пустой список choices")
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, list):
+            return "".join(
+                str(part.get("text", "")) for part in content if isinstance(part, dict)
+            )
+        return str(content or "")
+
+    def _call_gigachat(self, system: str, user: str) -> str:
         client = self._get_client()
         response = client.chat.create(
             {
@@ -137,8 +202,8 @@ class GigaChatJSON:
         for attempt in range(1, retries + 1):
             try:
                 raw = self._call(system, prompt)
-            except Exception as exc:  # noqa: BLE001 — сеть/квоты GigaChat
-                logger.warning("GigaChat ошибка (попытка %s/%s): %s", attempt, retries, exc)
+            except Exception as exc:  # noqa: BLE001 — сеть/квоты/HTTP 429 и 5xx провайдера
+                logger.warning("LLM ошибка (попытка %s/%s): %s", attempt, retries, exc)
                 if attempt < retries:
                     time.sleep(2**attempt + random.uniform(0, 1))
                     continue
@@ -149,7 +214,7 @@ class GigaChatJSON:
                 return data
 
             logger.warning(
-                "GigaChat вернул невалидный JSON (попытка %s/%s): %r",
+                "LLM вернул невалидный JSON (попытка %s/%s): %r",
                 attempt,
                 retries,
                 (raw or "")[:400],

@@ -7,13 +7,13 @@ from scraper.teachers.stats import average_rating, review_hash
 def test_review_hash_is_stable():
     first = review_hash(
         source_url="https://reviews.example/teachers/1",
-        teacher_name="Чечеков А.Б.",
+        teacher_name="Чечиков А.Б.",
         text="Строгий, но справедливый",
         review_date=date(2024, 3, 12),
     )
     second = review_hash(
         source_url="https://reviews.example/teachers/1",
-        teacher_name="чечеков а.б.",
+        teacher_name="чечиков а.б.",
         text="  Строгий, но справедливый  ",
         review_date=date(2024, 3, 12),
     )

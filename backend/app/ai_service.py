@@ -1,9 +1,9 @@
-import os
-from sentence_transformers import SentenceTransformer, CrossEncoder 
-from gigachat import GigaChat
-import traceback
-import json
 import difflib
+import json
+
+from sentence_transformers import SentenceTransformer, CrossEncoder
+
+from .llm_client import chat, chat_sync
 # --- 1. Локальная модель для эмбеддингов ---
 # Загружаем легкую (34M) модель, которая отлично понимает русский язык
 print("Загрузка модели эмбеддингов USER-bge-m3...")
@@ -17,21 +17,16 @@ def get_embedding(text: str) -> list[float]:
 print("Загрузка реранкера DiTy/cross-encoder-russian-msmarco...")
 reranker_model = CrossEncoder('DiTy/cross-encoder-russian-msmarco', max_length=512)
 
-# --- 2. GigaChat для генерации ответов ---
-# Отключаем проверку SSL-сертификатов для упрощения тестов (в продакшене — только с сертификатами Минцифры)
-giga = GigaChat(
-    base_url="https://api.giga.chat/v1", # Явно указываем актуальный адрес
-    credentials=os.getenv("GIGACHAT_CREDENTIALS"),
-    verify_ssl_certs=False,
-    model="GigaChat-2", # <-- Меняем на актуальное название
-)
+# --- 2. LLM для генерации ответов ---
+# DeepSeek (LLM_PROVIDER=deepseek) с автоматическим откатом на GigaChat.
+# Сам клиент живёт в app/llm_client.py — без torch, поэтому проверяется отдельным процессом.
 
 async def ask_gigachat(
     question: str,
     context_chunks: list[str],
     extra_instructions: str | None = None,
 ) -> str:
-    """Отправляет вопрос и найденный контекст в GigaChat.
+    """Отправляет вопрос и найденный контекст в LLM (DeepSeek → резерв GigaChat).
 
     `extra_instructions` — блок из БД (досье преподавателя / статьи), приклеивается
     к системному промпту. Пользовательский текст туда не попадает.
@@ -54,44 +49,33 @@ async def ask_gigachat(
         )
     user_prompt = f"Контекст:\n{context}\n\nВопрос: {question}"
 
-    response = await giga.achat.create({
-        "messages": [
+    return await chat(
+        [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
+            {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.2,
-    })
-    return response.messages[0].content
+        temperature=0.2,
+    )
 
 async def extract_search_keywords(question: str) -> str:
     prompt = f"Напиши через запятую главные слова из этого вопроса, без лишних слов: {question}"
     
     try:
-        response = await giga.achat.create({
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1,
-        })
-        
-        content = response.choices[0].message.content if hasattr(response, 'choices') else response.messages[0].content
-        
-        if isinstance(content, list):
-            keywords = " ".join([str(item.get("text", "")) for item in content if isinstance(item, dict)])
-        else:
-            keywords = str(content)
-            
-        keywords = keywords.replace('"', '').replace("'", "").strip()
-        
+        content = await chat([{"role": "user", "content": prompt}], temperature=0.1)
+        keywords = str(content).replace('"', '').replace("'", "").strip()
+
         if not keywords:
             return question
-            
-        print(f"DEBUG: GigaChat расширил: {keywords}")
+
+        print(f"DEBUG: LLM расширил запрос: {keywords}")
         return keywords
-        
+
     except Exception as e:
+        print(f"Ошибка расширения запроса: {e}")
         return question
 
 async def extract_metadata_from_text(text: str) -> dict:
-    """Просит GigaChat извлечь метаданные из первых страниц документа."""
+    """Просит LLM извлечь метаданные из первых страниц документа."""
     prompt = (
         f"Проанализируй текст документа и извлеки метаданные. "
         f"Верни ответ СТРОГО в формате JSON, без markdown-разметки (без ```json). "
@@ -104,16 +88,8 @@ async def extract_metadata_from_text(text: str) -> dict:
     )
     
     try:
-        response = await giga.achat.create({
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-        })
-        
-        content = response.choices[0].message.content if hasattr(response, 'choices') else response.messages[0].content
-        
-        if isinstance(content, list):
-            content = "".join([str(item.get("text", "")) for item in content if isinstance(item, dict)])
-            
+        content = await chat([{"role": "user", "content": prompt}], temperature=0.0)
+
         # Очищаем от возможной markdown-разметки
         clean_json = str(content).replace("```json", "").replace("```", "").strip()
         
@@ -142,16 +118,7 @@ ALLOWED_DISCIPLINES = [
 ]
 
 def extract_metadata_sync(text: str) -> dict:
-    import os
-    from gigachat import GigaChat
-    
-    local_giga = GigaChat(
-        base_url="https://api.giga.chat/v1",
-        credentials=os.getenv("GIGACHAT_CREDENTIALS"),
-        verify_ssl_certs=False,
-        model="GigaChat-2",
-    )
-    
+    """Синхронный путь (Celery worker): DeepSeek через httpx.Client, резерв — GigaChat."""
     # Формируем список для промпта
     disciplines_str = "\n".join([f"- {d}" for d in ALLOWED_DISCIPLINES])
 
@@ -167,16 +134,7 @@ def extract_metadata_sync(text: str) -> dict:
     )
     
     try:
-        response = local_giga.chat.create({
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-        })
-        
-        content = response.choices[0].message.content if hasattr(response, 'choices') else response.messages[0].content
-        if isinstance(content, list):
-            content_str = "".join([str(getattr(c, 'text', '')) for c in content])
-        else:
-            content_str = str(content)
+        content_str = chat_sync([{"role": "user", "content": prompt}], temperature=0.0)
 
         data = {}
         for line in content_str.split('\n'):

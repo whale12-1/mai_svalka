@@ -37,8 +37,11 @@ class Settings:
     ingest_token: str
     gigachat_credentials: str
 
-    llm_mode: str
+    llm_provider: str
     llm_model: str
+    deepseek_api_key: str
+    deepseek_base_url: str
+    deepseek_model: str
     llm_timeout: float
     llm_rps: float
 
@@ -78,8 +81,26 @@ class Settings:
         return self.max_file_mb * 1024 * 1024
 
 
+LLM_PROVIDERS = {"gigachat", "deepseek", "stub"}
+
+
+def _llm_provider() -> str:
+    """SCRAPER_LLM_MODE — явный override (в т.ч. `stub`), иначе общий `LLM_PROVIDER`."""
+    explicit = _str("SCRAPER_LLM_MODE").strip().lower()
+    value = explicit or _str("LLM_PROVIDER", "gigachat").strip().lower()
+    return value if value in LLM_PROVIDERS else "gigachat"
+
+
+def _llm_model(provider: str) -> str:
+    explicit = _str("SCRAPER_LLM_MODEL").strip()
+    if explicit:
+        return explicit
+    return _str("DEEPSEEK_MODEL", "deepseek-chat") if provider == "deepseek" else "GigaChat-2"
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    provider = _llm_provider()
     return Settings(
         database_url=_str("DATABASE_URL", "postgresql+asyncpg://forum:forum@db:5432/forum"),
         redis_url=_str("REDIS_URL", "redis://redis:6379/0"),
@@ -88,8 +109,11 @@ def get_settings() -> Settings:
         ),
         ingest_token=_str("SCRAPER_INGEST_TOKEN", "dev-ingest-token"),
         gigachat_credentials=_str("GIGACHAT_CREDENTIALS"),
-        llm_mode=_str("SCRAPER_LLM_MODE", "gigachat").lower(),
-        llm_model=_str("SCRAPER_LLM_MODEL", "GigaChat-2"),
+        llm_provider=provider,
+        llm_model=_llm_model(provider),
+        deepseek_api_key=_str("DEEPSEEK_API_KEY"),
+        deepseek_base_url=_str("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+        deepseek_model=_str("DEEPSEEK_MODEL", "deepseek-chat"),
         llm_timeout=_float("SCRAPER_LLM_TIMEOUT", 60.0),
         llm_rps=_float("SCRAPER_LLM_RPS", 0.5),
         user_agent=_str(

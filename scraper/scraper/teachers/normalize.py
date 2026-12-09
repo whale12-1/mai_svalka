@@ -23,7 +23,7 @@ class NameParts:
 
 
 def normalize_fio(raw: str) -> NameParts | None:
-    """«Чечеков А.Б.» / «Чечеков Александр Борисович» → ('чечеков', 'аб')."""
+    """«Чечиков А.Б.» / «Чечиков Александр Борисович» → ('чечиков', 'аб')."""
     original = (raw or "").strip()
     if not original:
         return None

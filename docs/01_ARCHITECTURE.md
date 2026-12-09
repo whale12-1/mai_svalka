@@ -13,6 +13,10 @@
 | `bot` | `backend/Dockerfile` | — | ~160 MiB | aiogram 3, ходит в `http://backend:8000` |
 | `scraper` | `scraper/Dockerfile` (python:3.12-slim, без ML) | 9100 | **~90–150 MiB** | веб-парсинг, ИИ-классификация, досье преподавателей |
 
+`backend` и `worker` используют **общий named volume `hf_cache`** (`mai_svalka_hf_cache`),
+смонтированный в `/root/.cache/huggingface` (~2.1 ГБ моделей). Кэш переживает пересоздание
+контейнеров, `docker compose up -d` и правку `.env` — повторного скачивания нет.
+
 Бюджет памяти WSL в этой среде: **7.6 GiB** на все контейнеры.
 `scraper` имеет `mem_limit: 512m` как предохранитель.
 
@@ -25,7 +29,7 @@
 
 ### 2.2 Сбор материалов парсером
 `scraper` (планировщик) → обход источника → жёсткие фильтры файла (расширение, размер, sha256/md5)
-→ ИИ-классификатор (GigaChat) → `scraped_items_queue`
+→ ИИ-классификатор (DeepSeek, резерв GigaChat) → `scraped_items_queue`
 → если `approved` → `POST http://backend:8000/internal/ingest/material` (X-Ingest-Token)
 → тот же сервис `materials_service` → MinIO + Celery (без дублирования OCR-логики).
 
@@ -40,8 +44,28 @@
 2. in-memory индекс фамилий (падежные основы) → O(1) поиск упоминаний;
 3. `load_dossiers` — один запрос по найденным id;
 4. FTS по `knowledge_articles`;
-5. RAG по `document_chunks` (вектор + FTS + реранкер) → GigaChat с блоком досье в системном промпте;
+5. RAG по `document_chunks` (вектор + FTS + реранкер) → LLM (DeepSeek, резерв GigaChat)
+   с блоком досье в системном промпте;
 6. кэш Redis `ai_answer:<md5(q)>:d<версия досье>`.
+
+Если `document_chunks` пуст, но найдены досье преподавателей или статьи, ответ всё равно
+генерируется по ним (`search.py`: заглушка только когда пусты **все три** источника).
+
+### 2.4 LLM-провайдер: DeepSeek (основной) + GigaChat (резерв)
+
+* Выбор — переменная `LLM_PROVIDER` (`deepseek` | `gigachat`), читается из `backend/app/config.py`
+  и `scraper/scraper/settings.py`.
+* Лёгкий клиент backend — `backend/app/llm_client.py`: **без torch/sentence_transformers**,
+  поэтому его можно проверять отдельным процессом без загрузки ~2 ГБ моделей.
+  `httpx.AsyncClient` — для FastAPI (`ask_gigachat`, `/search/ai`), `httpx.Client` —
+  для Celery (`extract_metadata_sync` в `app/worker.py`).
+* DeepSeek: `POST {DEEPSEEK_BASE_URL}/chat/completions`, `Authorization: Bearer <ключ>`
+  (заголовок никогда не логируется), таймаут `DEEPSEEK_TIMEOUT` (60 с), 3 попытки с
+  экспоненциальным backoff на таймауты и HTTP `429/5xx`, затем автоматический откат на GigaChat.
+* Scraper: `response_format={"type":"json_object"}` + `temperature=0.0`; слово `json`
+  гарантируется в промпте (иначе DeepSeek отдаёт HTTP 400). Ответ проходит через
+  `parse_llm_json` + Pydantic-валидацию (как и раньше).
+* Ключ хранится **только** в локальном `.env` (`DEEPSEEK_API_KEY`); в `.env.example` — пустой шаблон.
 
 ## 3. Схема БД (расширение scraper)
 
@@ -59,27 +83,44 @@
 
 ## 4. Кэш HuggingFace — критично
 
-Модели (`deepvk/USER-bge-m3`, `DiTy/cross-encoder-russian-msmarco`, ~2–4.5 ГБ) лежат в
-writable-слое контейнеров `backend`/`worker` (`/root/.cache/huggingface`).
+Модели (`deepvk/USER-bge-m3`, `DiTy/cross-encoder-russian-msmarco`, ~2.1 ГБ) лежат в
+named volume **`hf_cache`** (`mai_svalka_hf_cache` → `/root/.cache/huggingface`),
+общем для `backend` и `worker`. Writable-слой контейнеров больше не используется.
 
-**Можно:** `docker compose restart backend worker` (слой сохраняется),
-правка кода в смонтированном `./backend:/app` (uvicorn `--reload`).
+**Можно:** `docker compose restart backend worker`, `docker compose up -d` (в т.ч. после
+правки `.env`), правка кода в смонтированном `./backend:/app` (uvicorn `--reload`).
 
-**Нельзя без подготовки:** `docker compose up -d` после изменения `.env` (compose
-пересоздаёт контейнеры → кэш теряется), `up --build backend worker`, `down`.
+**Нельзя без подготовки:** `docker compose down -v` (удаляет тома), удаление
+`mai_svalka_hf_cache`, `up --build backend worker` (пересборка образа, не тома, — кэш
+сохраняется, но занимает время).
 
-### Безопасная процедура включения named volume `hf_cache`
+### Процедура переноса кэша в том (без скачивания из сети)
+
+`docker cp` не умеет контейнер→контейнер, а пайп через PowerShell портит бинарный поток.
+Поэтому перенос делается **detached `cmd`** с нативным пайпом (симлинки `snapshots/* → ../../blobs/*`
+сохраняются, хост не участвует):
+
 ```powershell
-# 1) бэкап текущего кэша из контейнеров
-docker compose cp backend:/root/.cache/huggingface ./.hf_cache_backup/backend
-docker compose cp worker:/root/.cache/huggingface  ./.hf_cache_backup/worker
-# 2) в docker-compose.yml раскомментировать volume hf_cache для backend и worker
-# 3) пересоздать (том пока пустой)
+# 0) проверить одинаковость наборов моделей
+docker compose exec -T backend ls /root/.cache/huggingface/hub
+docker compose exec -T worker  ls /root/.cache/huggingface/hub
+# 1) создать том с явным именем и helper-контейнер для записи в него
+docker volume create mai_svalka_hf_cache
+docker run -d --name hf_cache_filler -v mai_svalka_hf_cache:/dest mai_svalka-backend:latest sleep 900
+# 2) в docker-compose.yml добавить hf_cache для backend и worker (том уже наполняется ниже)
+# 3) перенос: нативный пайп docker cp, запускать через cmd и отдельным процессом
+#    .hf_cache_backup/migrate.bat:
+#      docker cp mai_svalka-backend-1:/root/.cache/huggingface/. - | docker cp - hf_cache_filler:/dest/
+# 4) сверить полноту (должно совпасть с контейнером)
+docker exec hf_cache_filler sh -c "du -sb /dest; find /dest -type f | wc -l; find /dest -type l | wc -l"
+# 5) только теперь пересоздать контейнеры — модели читаются из тома
 docker compose up -d backend worker
-# 4) вернуть кэш в тома
-docker compose cp ./.hf_cache_backup/backend/. backend:/root/.cache/huggingface
-docker compose cp ./.hf_cache_backup/worker/.  worker:/root/.cache/huggingface
-# 5) проверить, что модели грузятся с диска (без скачивания)
-docker compose logs worker --tail 30
+# 6) в логах не должно быть Downloading/Fetching
+docker compose logs backend --tail 50
+# 7) убрать helper и временный бэкап
+docker rm -f hf_cache_filler
+Remove-Item -Recurse -Force ./.hf_cache_backup
 ```
-`.hf_cache_backup/` нужно добавить в `.gitignore`.
+
+Важно: **не** запускать `up -d` до наполнения тома — иначе `backend` начнёт качать модели
+в пустой том раньше, чем завершится копирование. `.hf_cache_backup/` уже в `.gitignore`.

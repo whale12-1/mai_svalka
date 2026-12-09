@@ -183,7 +183,8 @@ async def ai_search(
     
     rows = (await db.execute(sql, {"vec": str(query_vector), "fts_q": fts_query})).all()
     
-    if not rows:
+    # Заглушка только если пусты ВСЕ источники: чанки, досье преподавателей и статьи.
+    if not rows and not teachers_ctx and not articles:
         return {
             "answer": "В базе нет информации по этому запросу.",
             "sources": [],
@@ -193,14 +194,20 @@ async def ai_search(
             ],
         }
 
-    # 4. МАГИЯ РЕРАНКЕРА
-    pairs = [[q, r.content] for r in rows]
-    rerank_scores = await asyncio.to_thread(reranker_model.predict, pairs)
-    reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
-    
-    # Берем ТОП-3 (исправлен баг, раньше было 5)
-    top_rows = [item[0] for item in reranked_rows[:3]]
-    print(f"DEBUG: Реранкер отобрал 3 лучших куска из {len(rows)} кандидатов.")
+    # 4. МАГИЯ РЕРАНКЕРА (только если в библиотеке есть чанки)
+    if rows:
+        pairs = [[q, r.content] for r in rows]
+        rerank_scores = await asyncio.to_thread(reranker_model.predict, pairs)
+        reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
+
+        # Берем ТОП-3 (исправлен баг, раньше было 5)
+        top_rows = [item[0] for item in reranked_rows[:3]]
+        print(f"DEBUG: Реранкер отобрал 3 лучших куска из {len(rows)} кандидатов.")
+    else:
+        # Чанков нет, но есть досье/статьи: отвечаем по ним, без реранкера.
+        reranked_rows = []
+        top_rows = []
+        print("DEBUG: чанков в библиотеке нет — отвечаем по досье преподавателей и статьям.")
 
     # 5. Формируем контекст и отправляем в GigaChat
     context_chunks = [

@@ -122,9 +122,9 @@ def run_forever() -> None:
         logger.info("Health-сервер слушает :%s", settings.health_port)
 
     logger.info(
-        "Планировщик запущен: tick=%ss, llm_mode=%s, auto_approve>=%.2f, max_ingest=%s",
+        "Планировщик запущен: tick=%ss, llm_provider=%s, auto_approve>=%.2f, max_ingest=%s",
         settings.tick_seconds,
-        settings.llm_mode,
+        settings.llm_provider,
         settings.auto_approve_confidence,
         settings.max_ingest_per_run,
     )
