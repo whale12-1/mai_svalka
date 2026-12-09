@@ -26,8 +26,16 @@ giga = GigaChat(
     model="GigaChat-2", # <-- Меняем на актуальное название
 )
 
-async def ask_gigachat(question: str, context_chunks: list[str]) -> str:
-    """Отправляет вопрос и найденный контекст в GigaChat."""
+async def ask_gigachat(
+    question: str,
+    context_chunks: list[str],
+    extra_instructions: str | None = None,
+) -> str:
+    """Отправляет вопрос и найденный контекст в GigaChat.
+
+    `extra_instructions` — блок из БД (досье преподавателя / статьи), приклеивается
+    к системному промпту. Пользовательский текст туда не попадает.
+    """
     context = "\n\n---\n\n".join(context_chunks)
     system_prompt = (
         "Ты — строгий академический ассистент. Твоя задача — ответить на вопрос, используя ТОЛЬКО предоставленный контекст.\n"
@@ -37,6 +45,13 @@ async def ask_gigachat(question: str, context_chunks: list[str]) -> str:
         "3. Если контекст не содержит нужной информации, честно напиши: 'В загруженных материалах нет ответа на этот вопрос. Но я знаю, что...' и дай ответ из своих знаний.\n"
         "4. Не выдумывай факты, которых нет в тексте."
     )
+    if extra_instructions:
+        system_prompt += (
+            "\n5. Если вопрос касается конкретного преподавателя, обязательно учти его досье "
+            "(требования, как сдавать, инструкции ассистенту) — оно дано ниже и имеет приоритет "
+            "над общими советами.\n\n"
+            f"{extra_instructions}"
+        )
     user_prompt = f"Контекст:\n{context}\n\nВопрос: {question}"
 
     response = await giga.achat.create({

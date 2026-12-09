@@ -1,0 +1,60 @@
+# Декларативный реестр источников.
+# Загрузить: docker compose exec scraper python -m scraper seed --file seed/sources.yaml
+sources:
+  - name: "МАИ — официальный сайт"
+    base_url: "https://mai.ru/"
+    source_type: official_mai
+    adapter_name: mai_official
+    crawl_interval_hours: 168
+    max_pages: 12
+    allowed_domains: ["mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://mai.ru/education/"
+        - "https://mai.ru/education/studies/institutes/"
+      max_depth: 2
+      save_articles: true
+      # mai.ru отдаёт цепочку от корневого сертификата Минцифры, которого нет в контейнере.
+      # В проде лучше поставить этот корневой сертификат и убрать флаг.
+      verify_ssl: false
+      teacher_link_pattern: "/employees/"
+      department_code_regex: "\\((\\d{3})\\)"
+
+  - name: "МАИ — студенческие материалы (edu_archive)"
+    base_url: "https://mai.ru/"
+    source_type: edu_archive
+    adapter_name: universal
+    crawl_interval_hours: 168
+    max_pages: 10
+    allowed_domains: ["mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://mai.ru/education/"
+      max_depth: 2
+      save_articles: true
+      max_files_per_page: 10
+      verify_ssl: false
+
+  # Шаблон для сайта отзывов: включите после заполнения селекторов.
+  - name: "Отзывы о преподавателях (шаблон)"
+    base_url: "https://example-reviews.ru/"
+    source_type: teacher_reviews
+    adapter_name: teacher_reviews
+    crawl_interval_hours: 72
+    max_pages: 20
+    allowed_domains: ["example-reviews.ru"]
+    is_active: false
+    config_json:
+      list_urls:
+        - "https://example-reviews.ru/teachers?page={n}"
+      page_limit: 5
+      selectors:
+        review_container: ".review-item"
+        teacher_name: ".teacher-name"
+        rating: ".rating"
+        date: "time[datetime]"
+        text: ".review-text"
+        subject: ".subject"
+        department: ".department"

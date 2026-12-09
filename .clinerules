@@ -1,0 +1,44 @@
+# .clinerules — обязательные правила для всех задач в проекте mai_svalka
+
+## 1. Цикл работы
+1. Любая задача начинается в **Plan Mode**: прочитать `docs/00_INDEX.md` и
+   `docs/05_CURRENT_STATE.md`, изучить затрагиваемый код, составить план.
+2. Реализация — только после согласования плана и переключения в **Act Mode**.
+3. После изменений обязательно обновить `docs/03_CHANGELOG.md`, `docs/05_CURRENT_STATE.md`
+   и затронутые тематические файлы `docs/`.
+4. В конце отчёта приложить вывод `git status` и список всех созданных/изменённых файлов.
+
+## 2. Git — СТРОГО read-only
+* Разрешено: `git status`, `git diff`, `git branch --show-current`.
+* Запрещено: `git add`, `git commit`, `git push`, `git checkout`, `git reset`, `git merge`,
+  `git stash`, `git rebase` и любые другие изменяющие команды. Коммиты делает только пользователь.
+
+## 3. Память и ML
+* Сервис `scraper` — лёгкий (цель 50–150 МБ). В `scraper` **запрещено** импортировать
+  `backend/app/*`, `torch`, `sentence_transformers`, `transformers`, `CrossEncoder`
+  (проверяется `scraper/tests/test_no_ml_imports.py`).
+* Не выполнять `docker compose down` и не пересоздавать `backend`/`worker` без сохранения
+  кэша HuggingFace (`/root/.cache/huggingface`, 2–4.5 ГБ). Перед любым `up -d`/`up --build`
+  для этих сервисов — сделать бэкап кэша (`docs/01_ARCHITECTURE.md` §4).
+* `.env`: не перезаписывать и не удалять существующие ключи. Новые переменные — только с
+  безопасными дефолтами и явным упоминанием в отчёте.
+
+## 4. Код и БД
+* Новые файлы — UTF-8 с окончаниями LF.
+* Не держать открытую сессию/транзакцию БД во время сетевых запросов (HTTP, LLM).
+* Upsert'ы — через `INSERT ... ON CONFLICT` (для частичных индексов указывать `index_where`).
+* В async-ручках FastAPI не допускать блокирующих вызовов; CPU-bound — через `asyncio.to_thread`.
+* Избегать N+1 (`selectinload`), тяжёлые выборки — с индексами (проверять `EXPLAIN`).
+
+## 5. Отладка
+* На одну ошибку — максимум **3 попытки** исправления с перепроверкой логов/тестов.
+  Если не исправлено — остановиться, приложить точный traceback, причину и варианты решения.
+* Секреты из `.env` в отчёты не выводить.
+
+## 6. Верификация
+* Миграции: `docker compose exec backend alembic upgrade head`.
+* Тесты scraper: `docker compose exec scraper python -m pytest tests -q`.
+* Смоук backend без повторной загрузки PyTorch: `GET http://localhost:8000/openapi.json`
+  (не импортировать `app.main` отдельным процессом).
+* Офлайн E2E: `docker compose exec scraper python -m scraper selftest`.
+* RAM: `docker stats --no-stream`.

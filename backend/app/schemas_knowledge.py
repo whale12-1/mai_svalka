@@ -1,0 +1,181 @@
+"""Pydantic-схемы подсистемы сбора знаний МАИ (справочники, досье, парсер)."""
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+# --- Справочники ---
+
+class InstituteOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    number: int
+    name: str
+    short_name: str | None = None
+
+
+class DepartmentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    code: str
+    name: str
+    institute_id: int | None = None
+    institute_number: int | None = None
+
+
+class SubjectOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    canonical_name: str
+    aliases: list[str] = Field(default_factory=list)
+    department_id: int | None = None
+
+
+# --- Досье преподавателей ---
+
+class TeacherBriefOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    full_name: str
+    surname: str
+    department_id: int | None = None
+    department_code: str | None = None
+    academic_degree: str | None = None
+    teaching_style: str | None = None
+    strictness_score: float | None = None
+    reviews_count: int = 0
+    has_profile: bool = False
+
+
+class TeacherReviewOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_url: str
+    raw_text: str
+    rating: Decimal | None = None
+    review_date: date | None = None
+    created_at: datetime | None = None
+
+
+class TeacherDetailOut(TeacherBriefOut):
+    official_url: str | None = None
+    subjects_json: list[str] = Field(default_factory=list)
+    bio_raw: str | None = None
+    requirements_summary: str | None = None
+    exam_tips: str | None = None
+    ai_assistant_instructions: str | None = None
+    profile_updated_at: datetime | None = None
+    reviews: list[TeacherReviewOut] = Field(default_factory=list)
+    materials: list[dict] = Field(default_factory=list)
+
+
+class TeacherUpdateIn(BaseModel):
+    department_id: int | None = None
+    academic_degree: str | None = None
+    teaching_style: str | None = None
+    strictness_score: float | None = Field(default=None, ge=1, le=5)
+    requirements_summary: str | None = None
+    exam_tips: str | None = None
+    ai_assistant_instructions: str | None = None
+
+
+class TeacherListOut(BaseModel):
+    items: list[TeacherBriefOut]
+    total: int
+    page: int
+    page_size: int
+
+
+# --- Парсер ---
+
+class SourceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    base_url: str
+    source_type: str
+    adapter_name: str
+    crawl_interval_hours: int
+    max_pages: int
+    allowed_domains: list[str] = Field(default_factory=list)
+    config_json: dict = Field(default_factory=dict)
+    is_active: bool
+    last_crawled_at: datetime | None = None
+    last_status: str | None = None
+    last_error: str | None = None
+    run_requested_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+class SourceCreateIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=200)
+    base_url: str = Field(..., min_length=5, max_length=600)
+    source_type: Literal["official_mai", "department", "teacher_reviews", "edu_archive", "wiki_guide"]
+    adapter_name: Literal["universal", "mai_official", "teacher_reviews"] = "universal"
+    crawl_interval_hours: int = Field(default=168, ge=1, le=24 * 365)
+    max_pages: int = Field(default=50, ge=1, le=5000)
+    allowed_domains: list[str] = Field(default_factory=list)
+    config_json: dict = Field(default_factory=dict)
+    is_active: bool = True
+
+
+class SourceUpdateIn(BaseModel):
+    name: str | None = None
+    base_url: str | None = None
+    source_type: str | None = None
+    adapter_name: str | None = None
+    crawl_interval_hours: int | None = Field(default=None, ge=1, le=24 * 365)
+    max_pages: int | None = Field(default=None, ge=1, le=5000)
+    allowed_domains: list[str] | None = None
+    config_json: dict | None = None
+    is_active: bool | None = None
+
+
+class RunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_id: int
+    trigger: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    status: str
+    pages_scanned: int
+    pages_changed: int
+    items_created: int
+    items_skipped: int
+    error_summary: str | None = None
+
+
+class QueueItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_id: int
+    run_id: int | None = None
+    item_kind: str
+    url: str
+    file_url: str | None = None
+    filename: str | None = None
+    mime_type: str | None = None
+    file_size: int | None = None
+    title: str | None = None
+    ai_classification: dict | None = None
+    ai_confidence: float | None = None
+    moderation_status: str
+    material_id: int | None = None
+    created_at: datetime | None = None
+
+
+class ModerationDecisionIn(BaseModel):
+    note: str | None = None

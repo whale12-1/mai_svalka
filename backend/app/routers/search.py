@@ -1,5 +1,6 @@
 import re
 import json
+import asyncio
 import hashlib
 import redis.asyncio as redis  # <-- ДОБАВЛЕНО ДЛЯ КЭША
 from fastapi import APIRouter, Depends, Query
@@ -10,6 +11,13 @@ from ..schemas import SearchResponse, MaterialListOut
 from ..models import Material
 from ..config import settings # <-- ДЛЯ REDIS_URL
 from ..ai_service import get_embedding, ask_gigachat, extract_search_keywords, reranker_model
+from ..services.teacher_context import (
+    build_teacher_context,
+    detect_teachers,
+    dossier_version,
+    get_articles_for,
+    load_dossiers,
+)
 
 router = APIRouter(prefix="/search", tags=["search"])
 
@@ -109,8 +117,23 @@ async def ai_search(
     q: str = Query(..., description="Ваш вопрос"),
     db: AsyncSession = Depends(get_db)
 ):
-    # 0. ПРОВЕРКА КЭША REDIS
+    # 0. Досье преподавателей и статьи (данные только из БД)
+    teachers_ctx: list[dict] = []
+    articles: list[dict] = []
+    dossier_ver = ""
+    if settings.ai_teacher_context:
+        try:
+            dossier_ver = await dossier_version(db)
+            briefs = await detect_teachers(db, q)
+            teachers_ctx = await load_dossiers(db, briefs)
+            articles = await get_articles_for(db, q)
+        except Exception as e:
+            print(f"[search/ai] контекст знаний недоступен: {e}")
+
+    # 1. ПРОВЕРКА КЭША REDIS (ключ включает версию досье → инвалидация без SCAN)
     cache_key = f"ai_answer:{hashlib.md5(q.lower().encode()).hexdigest()}"
+    if dossier_ver:
+        cache_key += f":d{dossier_ver}"
     try:
         cached = await redis_client.get(cache_key)
         if cached:
@@ -121,7 +144,7 @@ async def ai_search(
 
     # 1. Расширяем запрос через GigaChat
     search_keywords = await extract_search_keywords(q)
-    query_vector = get_embedding(search_keywords)
+    query_vector = await asyncio.to_thread(get_embedding, search_keywords)
     
     # 2. ЖЕСТКАЯ ОЧИСТКА ОТ СТОП-СЛОВ
     STOP_WORDS = {"что", "такое", "как", "где", "когда", "почему", "зачем", "это", "в", "на", "и", "с", "по", "для", "из", "от", "до", "не", "ни", "но", "или", "а", "же", "бы", "ли", "то", "так", "вы", "мы", "они", "она", "оно"}
@@ -161,11 +184,18 @@ async def ai_search(
     rows = (await db.execute(sql, {"vec": str(query_vector), "fts_q": fts_query})).all()
     
     if not rows:
-        return {"answer": "В базе нет информации по этому запросу.", "sources": []}
+        return {
+            "answer": "В базе нет информации по этому запросу.",
+            "sources": [],
+            "teachers": [{"id": t["id"], "full_name": t["full_name"]} for t in teachers_ctx],
+            "knowledge_articles": [
+                {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
+            ],
+        }
 
     # 4. МАГИЯ РЕРАНКЕРА
     pairs = [[q, r.content] for r in rows]
-    rerank_scores = reranker_model.predict(pairs)
+    rerank_scores = await asyncio.to_thread(reranker_model.predict, pairs)
     reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
     
     # Берем ТОП-3 (исправлен баг, раньше было 5)
@@ -178,12 +208,20 @@ async def ai_search(
         for r in top_rows
     ]
     
-    answer = await ask_gigachat(q, context_chunks)
+    for article in articles:
+        context_chunks.append(f"Источник (статья): {article['title']}\n{article['snippet']}")
+
+    teacher_ctx = build_teacher_context(teachers_ctx)
+    answer = await ask_gigachat(q, context_chunks, extra_instructions=teacher_ctx or None)
     sources = list({r.title for r in top_rows})
     
     result = {
         "answer": answer,
         "sources": sources,
+        "teachers": [{"id": t["id"], "full_name": t["full_name"]} for t in teachers_ctx],
+        "knowledge_articles": [
+            {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
+        ],
         "debug_context": [
             {
                 "rerank_score": round(float(score), 4), 

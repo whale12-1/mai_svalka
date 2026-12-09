@@ -1,0 +1,352 @@
+"""Обход одного источника: frontier, лимиты, дедупликация и обработка файлов."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+from . import repository
+from .adapters import create_adapter
+from .ai.classifier import SubjectMatcher, classify_material
+from .ai.client import GigaChatJSON
+from .extract.attachments import FileTooLarge, UnsupportedAttachment, download_attachment
+from .extract.html_to_markdown import content_hash, extract_text
+from .extract.urls import canonicalize_url
+from .fetching import RobotsCache, fetch_page, make_client
+from .logging_setup import get_logger
+from .pipeline.articles import save_article
+from .pipeline.reviews import save_reviews, save_teachers
+from .ratelimit import RateLimiter
+from .settings import Settings
+
+logger = get_logger("crawler")
+
+MAX_INGEST_FAILURES = 3
+
+
+@dataclass(slots=True)
+class RunStats:
+    pages_scanned: int = 0
+    pages_changed: int = 0
+    items_created: int = 0
+    items_skipped: int = 0
+    ingest_failures: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "pages_scanned": self.pages_scanned,
+            "pages_changed": self.pages_changed,
+            "items_created": self.items_created,
+            "items_skipped": self.items_skipped,
+        }
+
+
+class CrawlContext:
+    """Разделяемые зависимости одного прогона (один httpx.Client на весь обход)."""
+
+    def __init__(self, settings: Settings, source: dict[str, Any], run_id: int) -> None:
+        self.settings = settings
+        self.source = source
+        self.run_id = run_id
+        self.source_id = int(source["id"])
+        self.stats = RunStats()
+        self.matcher = SubjectMatcher(repository.list_subjects())
+        self.ai = GigaChatJSON(settings)
+        self.department_map = repository.department_ids_by_code()
+        self.limiter = RateLimiter(settings.delay_min, settings.delay_max)
+        self.ingested = 0
+
+
+def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str) -> None:
+    """Жёсткие фильтры → классификация ИИ → очередь → (авто)ингест."""
+    settings = ctx.settings
+    try:
+        with download_attachment(client, candidate.url, settings) as downloaded:
+            if repository.find_existing_file(downloaded.sha256, downloaded.md5):
+                ctx.stats.items_skipped += 1
+                return
+            if repository.find_queue_by_sha(downloaded.sha256):
+                ctx.stats.items_skipped += 1
+                return
+
+            classification = classify_material(
+                ctx.ai,
+                settings,
+                ctx.matcher,
+                url=downloaded.url,
+                page_title=page.title,
+                anchor_text=candidate.anchor_text,
+                filename=downloaded.filename,
+                mime=downloaded.mime,
+                size_bytes=downloaded.size,
+                page_markdown=page_markdown,
+            )
+
+            if not classification["is_educational"]:
+                moderation_status = "rejected"
+                note = "AI: не учебный материал"
+            elif classification["auto_approve"]:
+                moderation_status = "approved"
+                note = f"AI auto-approve ({classification['confidence']:.2f})"
+            else:
+                moderation_status = "pending"
+                note = f"AI confidence {classification['confidence']:.2f} < порога"
+
+            item_id = repository.insert_queue_item(
+                {
+                    "source_id": ctx.source_id,
+                    "run_id": ctx.run_id,
+                    "item_kind": "material",
+                    "url": candidate.page_url[:1000],
+                    "file_url": downloaded.url[:1000],
+                    "filename": downloaded.filename[:300],
+                    "mime_type": downloaded.mime[:120],
+                    "file_size": downloaded.size,
+                    "file_sha256": downloaded.sha256,
+                    "file_md5": downloaded.md5,
+                    "title": classification["clean_title"][:300],
+                    "payload_json": {
+                        "page_url": candidate.page_url,
+                        "anchor_text": candidate.anchor_text,
+                        "material_type": classification["material_type"],
+                    },
+                    "ai_classification": classification,
+                    "ai_confidence": classification["confidence"],
+                    "moderation_status": moderation_status,
+                    "moderation_note": note,
+                }
+            )
+            if item_id is None:
+                ctx.stats.items_skipped += 1
+                return
+            ctx.stats.items_created += 1
+
+            if moderation_status == "approved" and ctx.ingested < settings.max_ingest_per_run:
+                from .pipeline.materials import ingest_file
+
+                result = ingest_file(
+                    settings,
+                    fileobj=downloaded.tmp,
+                    filename=downloaded.filename,
+                    mime=downloaded.mime,
+                    title=classification["clean_title"],
+                    description=f"Автоматически собрано: {candidate.page_url}",
+                    discipline=classification["canonical_subject"],
+                    institute=(
+                        f"Институт №{classification['institute_number']}"
+                        if classification.get("institute_number")
+                        else ""
+                    ),
+                    course=classification.get("course"),
+                    teacher=classification.get("teacher_name") or "",
+                    db_type=classification["db_type"],
+                    source_url=downloaded.url,
+                    sha256=downloaded.sha256,
+                )
+                if result and result.get("material_id"):
+                    repository.mark_item_ingested(int(item_id), int(result["material_id"]), "ingested")
+                    ctx.ingested += 1
+                else:
+                    ctx.stats.ingest_failures += 1
+                    repository.mark_item_ingested(int(item_id), None, "ingest failed")
+    except (FileTooLarge, UnsupportedAttachment) as exc:
+        ctx.stats.items_skipped += 1
+        logger.debug("Файл отклонён %s: %s", candidate.url, exc)
+    except Exception as exc:  # noqa: BLE001 — один файл не должен ломать обход
+        ctx.stats.items_skipped += 1
+        logger.warning("Ошибка обработки файла %s: %s", candidate.url, exc)
+
+
+def ingest_approved(ctx: CrawlContext, client) -> int:
+    """Отправляет в библиотеку ранее одобренные элементы (в т.ч. одобренные вручную)."""
+    from .pipeline.materials import ingest_file
+
+    budget = max(0, ctx.settings.max_ingest_per_run - ctx.ingested)
+    if budget <= 0:
+        return 0
+
+    items = repository.approved_items(limit=budget)
+    done = 0
+    for item in items:
+        file_url = item.get("file_url")
+        if not file_url:
+            continue
+        findings = item.get("ai_classification") or {}
+        try:
+            with download_attachment(client, file_url, ctx.settings) as downloaded:
+                result = ingest_file(
+                    ctx.settings,
+                    fileobj=downloaded.tmp,
+                    filename=item.get("filename") or downloaded.filename,
+                    mime=item.get("mime_type") or downloaded.mime,
+                    title=item.get("title") or downloaded.filename,
+                    description=f"Автоматически собрано: {item.get('url') or downloaded.url}",
+                    discipline=str(findings.get("canonical_subject") or ""),
+                    institute=(
+                        f"Институт №{findings['institute_number']}"
+                        if findings.get("institute_number")
+                        else ""
+                    ),
+                    course=findings.get("course"),
+                    teacher=str(findings.get("teacher_name") or ""),
+                    db_type=str(findings.get("db_type") or "other"),
+                    source_url=item.get("url") or downloaded.url,
+                    sha256=downloaded.sha256,
+                )
+        except (FileTooLarge, UnsupportedAttachment) as exc:
+            repository.mark_item_ingested(int(item["id"]), None, f"download failed: {exc}")
+            continue
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Ошибка ингеста элемента %s: %s", item.get("id"), exc)
+            continue
+
+        if result and result.get("material_id"):
+            repository.mark_item_ingested(int(item["id"]), int(result["material_id"]), "ingested")
+            done += 1
+        else:
+            ctx.stats.ingest_failures += 1
+            repository.mark_item_ingested(int(item["id"]), None, "ingest failed")
+    return done
+
+
+def run_source(settings: Settings, source: dict[str, Any], trigger: str = "schedule") -> RunStats:
+    """Полный обход одного источника с записью в crawl_runs/crawled_pages."""
+    source_id = int(source["id"])
+    run_id = repository.create_run(source_id, trigger)
+    ctx = CrawlContext(settings, source, run_id)
+    adapter = create_adapter(source, settings)
+
+    max_pages = max(1, min(int(source.get("max_pages") or settings.max_pages_default), 5000))
+    max_depth = int(adapter.config.get("max_depth", settings.max_depth_default))
+
+    status = "ok"
+    error_summary: str | None = None
+    seen_urls: set[str] = set()
+
+    logger.info(
+        "Старт обхода #%s '%s' (adapter=%s, max_pages=%s)",
+        run_id,
+        source.get("name"),
+        adapter.name,
+        max_pages,
+    )
+
+    try:
+        verify_ssl = bool(adapter.config.get("verify_ssl", settings.verify_ssl))
+        with make_client(settings, verify=verify_ssl) as client:
+            robots = RobotsCache(client, settings.user_agent)
+            frontier: deque[tuple[str, int]] = deque()
+
+            for seed in adapter.seed_urls():
+                canonical = canonicalize_url(seed, source["base_url"])
+                if canonical and canonical not in seen_urls:
+                    seen_urls.add(canonical)
+                    frontier.append((canonical, 0))
+
+            while frontier and ctx.stats.pages_scanned < max_pages:
+                url, depth = frontier.popleft()
+                ctx.stats.pages_scanned += 1
+                ctx.limiter.wait(url)
+
+                if not robots.allowed(url):
+                    ctx.stats.items_skipped += 1
+                    logger.info("robots.txt запрещает обход %s", url)
+                    continue
+
+                page = fetch_page(client, url, settings)
+                if page is None:
+                    continue
+
+                if page.status in (404, 410):
+                    repository.upsert_page(
+                        source_id=source_id,
+                        url=url,
+                        title=None,
+                        content_hash=None,
+                        etag=None,
+                        last_modified=None,
+                        http_status=page.status,
+                    )
+                    continue
+
+                title, markdown = extract_text(page.html)
+                digest = content_hash(markdown)
+                previous = repository.get_page(url)
+
+                if previous and previous.get("content_hash") == digest:
+                    ctx.stats.items_skipped += 1
+                    repository.upsert_page(
+                        source_id=source_id,
+                        url=url,
+                        title=title,
+                        content_hash=digest,
+                        etag=(page.headers or {}).get("etag"),
+                        last_modified=(page.headers or {}).get("last-modified"),
+                        http_status=page.status,
+                    )
+                    continue
+
+                ctx.stats.pages_changed += 1
+                parsed = adapter.parse(page, markdown)
+
+                save_teachers(parsed.teachers, department_map=ctx.department_map)
+                save_reviews(parsed.reviews, source_id=source_id, department_map=ctx.department_map)
+                if parsed.article is not None:
+                    save_article(parsed.article, source_id)
+
+                for candidate in parsed.files:
+                    _handle_file(ctx, client, candidate, page, markdown)
+
+                for link, _index in parsed.links:
+                    canonical = canonicalize_url(link, page.final_url)
+                    if not canonical or canonical in seen_urls:
+                        continue
+                    if depth + 1 > max_depth:
+                        continue
+                    if not adapter.should_follow(canonical):
+                        continue
+                    seen_urls.add(canonical)
+                    frontier.append((canonical, depth + 1))
+
+                repository.upsert_page(
+                    source_id=source_id,
+                    url=url,
+                    title=title,
+                    content_hash=digest,
+                    etag=(page.headers or {}).get("etag"),
+                    last_modified=(page.headers or {}).get("last-modified"),
+                    http_status=page.status,
+                )
+
+            ingest_approved(ctx, client)
+
+    except Exception as exc:  # noqa: BLE001 — фиксируем и не роняем сервис
+        logger.exception("Обход источника '%s' завершился ошибкой", source.get("name"))
+        status = "failed"
+        error_summary = f"{type(exc).__name__}: {exc}"[:2000]
+
+    if status == "ok" and ctx.stats.ingest_failures:
+        status = "partial"
+        error_summary = f"ingest failures: {ctx.stats.ingest_failures}"
+
+    repository.finish_run(run_id, status=status, **ctx.stats.as_dict(), error_summary=error_summary)
+    repository.update_source_state(
+        source_id,
+        status=status,
+        error=error_summary,
+        clear_request=(trigger == "manual"),
+    )
+
+    logger.info(
+        "Обход #%s завершён: status=%s, страниц=%s, изменено=%s, создано=%s, пропущено=%s",
+        run_id,
+        status,
+        ctx.stats.pages_scanned,
+        ctx.stats.pages_changed,
+        ctx.stats.items_created,
+        ctx.stats.items_skipped,
+    )
+    return ctx.stats
+
+
+

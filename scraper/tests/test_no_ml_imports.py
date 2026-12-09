@@ -1,0 +1,24 @@
+"""Запрет на тяжёлые ML-библиотеки в лёгком сервисе scraper."""
+import sys
+
+FORBIDDEN = ("torch", "sentence_transformers", "transformers", "cross_encoder", "onnxruntime")
+
+
+def test_no_ml_imports_after_loading_modules():
+    import scraper.crawler  # noqa: F401
+    import scraper.scheduler  # noqa: F401
+    import scraper.ai.client  # noqa: F401
+    import scraper.adapters  # noqa: F401
+    import scraper.pipeline.materials  # noqa: F401
+
+    loaded = {name.split(".")[0] for name in sys.modules}
+    forbidden_loaded = sorted(set(FORBIDDEN) & loaded)
+    assert not forbidden_loaded, f"в scraper загружены ML-библиотеки: {forbidden_loaded}"
+
+
+def test_backend_modules_are_not_imported():
+    import scraper.crawler  # noqa: F401
+
+    assert not any(name.startswith("app.") for name in sys.modules), (
+        "scraper не должен импортировать backend-модули (они тянут torch)"
+    )

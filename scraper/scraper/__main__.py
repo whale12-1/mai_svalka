@@ -1,0 +1,287 @@
+"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest."""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from sqlalchemy import text
+
+from . import repository
+from .crawler import run_source
+from .db import session
+from .logging_setup import get_logger, setup_logging
+from .settings import get_settings
+
+logger = get_logger("cli")
+
+SOURCE_FIELDS = (
+    "name", "base_url", "source_type", "adapter_name", "crawl_interval_hours",
+    "max_pages", "allowed_domains", "config_json", "is_active",
+)
+
+
+def _load_sources(path: str) -> list[dict]:
+    import yaml
+
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return data.get("sources") or []
+
+
+def cmd_seed(args: argparse.Namespace) -> int:
+    path = args.file or "seed/sources.yaml"
+    sources = _load_sources(path)
+    if not sources:
+        print(f"Файл {path} не содержит источников")
+        return 1
+    for item in sources:
+        payload = {key: item[key] for key in SOURCE_FIELDS if key in item}
+        payload.setdefault("allowed_domains", [])
+        payload.setdefault("config_json", {})
+        payload.setdefault("is_active", True)
+        source_id = repository.upsert_source(payload)
+        print(f"OK  {item.get('name')} -> id={source_id}")
+    print(f"Источников обработано: {len(sources)}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    if args.source:
+        source = repository.get_source(int(args.source))
+        if not source:
+            print(f"Источник {args.source} не найден")
+            return 1
+        sources = [source]
+    elif args.all:
+        sources = [item for item in repository.list_sources() if item.get("is_active")]
+    else:
+        print("Укажите --source ID или --all")
+        return 1
+
+    if args.max_pages:
+        for source in sources:
+            source["max_pages"] = int(args.max_pages)
+
+    trigger = "manual" if args.force else "schedule"
+    for source in sources:
+        stats = run_source(settings, source, trigger=trigger)
+        print(
+            f"Источник {source['id']} '{source['name']}': страниц={stats.pages_scanned}, "
+            f"изменено={stats.pages_changed}, создано={stats.items_created}, "
+            f"пропущено={stats.items_skipped}"
+        )
+        if getattr(args, "once", False):
+            break
+    return 0
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    from .scheduler import profile_teacher
+
+    profile = profile_teacher(get_settings(), int(args.teacher))
+    if not profile:
+        print("Профиль не сформирован (мало данных или LLM недоступен)")
+        return 1
+    print(json.dumps(profile, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_reprofile(args: argparse.Namespace) -> int:
+    from .scheduler import profile_pending
+
+    settings = dataclasses.replace(get_settings(), profile_batch=int(args.limit or 2))
+    done = profile_pending(settings)
+    print(f"Досье обновлено: {done}")
+    return 0
+
+
+def _serve_fixtures(directory: Path, port: int) -> ThreadingHTTPServer:
+    handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def cmd_selftest(args: argparse.Namespace) -> int:
+    """Офлайн E2E: локальная фикстура + стаб LLM. Интернет не требуется."""
+    fixtures = Path(__file__).resolve().parent.parent / "fixtures" / "demo_site"
+    if not fixtures.exists():
+        print(f"Нет фикстур: {fixtures}")
+        return 1
+
+    port = int(args.port or 8123)
+    server = _serve_fixtures(fixtures, port)
+    base_url = f"http://127.0.0.1:{port}/"
+
+    source_id = repository.upsert_source(
+        {
+            "name": "SELFTEST demo site",
+            "base_url": base_url,
+            "source_type": "edu_archive",
+            "adapter_name": "universal",
+            "crawl_interval_hours": 8760,
+            "max_pages": 5,
+            "allowed_domains": ["127.0.0.1"],
+            "config_json": {"seed_urls": [base_url], "max_depth": 2, "save_articles": True},
+            "is_active": False,
+        }
+    )
+
+    settings = dataclasses.replace(
+        get_settings(),
+        llm_mode="stub",
+        allow_local_domains=True,
+        delay_min=0.0,
+        delay_max=0.05,
+        max_ingest_per_run=1,
+    )
+    source = repository.get_source(source_id)
+
+    # Детерминированный selftest: чистим состояние демо-источника от прошлых прогонов.
+    with session() as db:
+        for table in ("scraped_items_queue", "crawled_pages", "crawl_runs"):
+            db.execute(text(f"DELETE FROM {table} WHERE source_id = :sid"), {"sid": source_id})
+
+    stats = run_source(settings, source, trigger="manual")
+
+    with session() as db:
+        run_row = db.execute(
+            text(
+                "SELECT status, pages_scanned, pages_changed, items_created FROM crawl_runs "
+                "WHERE source_id = :sid ORDER BY id DESC LIMIT 1"
+            ),
+            {"sid": source_id},
+        ).first()
+        queue_row = db.execute(
+            text("SELECT count(*) FROM scraped_items_queue WHERE source_id = :sid"),
+            {"sid": source_id},
+        ).scalar_one()
+        page_row = db.execute(
+            text("SELECT count(*) FROM crawled_pages WHERE source_id = :sid"), {"sid": source_id}
+        ).scalar_one()
+
+    # --- Фаза 2: отзывы (адаптер teacher_reviews + entity resolution + дедуп) ---
+    reviews_sid = repository.upsert_source(
+        {
+            "name": "SELFTEST reviews",
+            "base_url": base_url,
+            "source_type": "teacher_reviews",
+            "adapter_name": "teacher_reviews",
+            "crawl_interval_hours": 8760,
+            "max_pages": 3,
+            "allowed_domains": ["127.0.0.1"],
+            "config_json": {
+                "list_urls": [f"{base_url}teachers.html"],
+                "save_articles": False,
+                "max_depth": 1,
+                "selectors": {
+                    "review_container": ".review-item",
+                    "teacher_name": ".teacher-name",
+                    "rating": ".rating",
+                    "date": "time[datetime]",
+                    "text": ".review-text",
+                    "subject": ".subject",
+                    "department": ".department",
+                },
+            },
+            "is_active": False,
+        }
+    )
+    with session() as db:
+        for table in ("scraped_items_queue", "crawl_runs"):
+            db.execute(text(f"DELETE FROM {table} WHERE source_id = :sid"), {"sid": reviews_sid})
+        # crawled_pages.url уникален глобально — чистим по префиксу демо-URL,
+        # иначе страница отзывов считается уже обойдённой (фаза 1).
+        db.execute(text("DELETE FROM crawled_pages WHERE url LIKE :pat"), {"pat": f"{base_url}%"})
+
+    # сервер фикстур уже запущен выше и продолжает отдавать файлы
+    run_source(settings, repository.get_source(reviews_sid), trigger="manual")
+    with session() as db:
+        teachers_count = db.execute(text("SELECT count(*) FROM teachers")).scalar_one()
+        reviews_count = db.execute(text("SELECT count(*) FROM teacher_reviews")).scalar_one()
+    server.shutdown()
+    server.server_close()
+
+    print("=== SELFTEST ===")
+    print(f"страниц обойдено: {stats.pages_scanned}, изменено: {stats.pages_changed}")
+    print(
+        f"crawl_runs: status={run_row[0]}, scanned={run_row[1]}, changed={run_row[2]}, "
+        f"created={run_row[3]}"
+    )
+    print(f"crawled_pages: {page_row}; scraped_items_queue: {queue_row}")
+    print(f"teachers: {teachers_count}; teacher_reviews: {reviews_count}")
+
+    import hashlib
+
+    demo_sha = hashlib.sha256((fixtures / "demo-material.txt").read_bytes()).hexdigest()
+    with session() as db:
+        material_row = db.execute(
+            text("SELECT count(*) FROM material_files WHERE file_hash = :h"), {"h": demo_sha}
+        ).scalar_one()
+    print(f"демо-файл в библиотеке (material_files): {material_row}")
+
+    ok = (
+        run_row[0] in ("ok", "partial")
+        and page_row > 0
+        and (queue_row > 0 or material_row > 0)
+        and teachers_count >= 2
+        and reviews_count >= 3
+    )
+    print("РЕЗУЛЬТАТ:", "OK" if ok else "FAIL")
+    return 0 if ok else 2
+
+
+def cmd_scheduler(_args: argparse.Namespace) -> int:
+    from .scheduler import run_forever
+
+    run_forever()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="scraper", description="Сбор знаний МАИ")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("scheduler", help="фоновый планировщик").set_defaults(func=cmd_scheduler)
+
+    p_seed = sub.add_parser("seed", help="загрузить источники из YAML")
+    p_seed.add_argument("--file", default=None)
+    p_seed.set_defaults(func=cmd_seed)
+
+    p_run = sub.add_parser("run", help="ручной обход источника")
+    p_run.add_argument("--source", default=None, help="id источника")
+    p_run.add_argument("--all", action="store_true")
+    p_run.add_argument("--max-pages", type=int, default=0)
+    p_run.add_argument("--force", action="store_true")
+    p_run.add_argument("--once", action="store_true", help="только первый источник")
+    p_run.set_defaults(func=cmd_run)
+
+    p_profile = sub.add_parser("profile", help="профилировать преподавателя")
+    p_profile.add_argument("--teacher", required=True)
+    p_profile.set_defaults(func=cmd_profile)
+
+    p_re = sub.add_parser("reprofile", help="обновить устаревшие досье")
+    p_re.add_argument("--limit", type=int, default=2)
+    p_re.set_defaults(func=cmd_reprofile)
+
+    p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")
+    p_self.add_argument("--port", type=int, default=8123)
+    p_self.set_defaults(func=cmd_selftest)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    setup_logging()
+    args = build_parser().parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

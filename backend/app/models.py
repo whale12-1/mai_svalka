@@ -61,7 +61,7 @@ class MaterialFile(Base):
     mime_type: Mapped[str] = mapped_column(String(100), default="application/octet-stream")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     material: Mapped[Material] = relationship(back_populates="files")
-    file_hash = mapped_column(String(32), unique=True, nullable=True)
+    file_hash = mapped_column(String(64), unique=True, nullable=True)
 
 class Vote(Base):
     __tablename__ = "votes"
@@ -113,3 +113,8 @@ class DocumentChunk(Base):
         # НОВЫЙ ИНДЕКС: для быстрого FTS
         Index("ix_chunks_search_tsv", "search_tsv", postgresql_using="gin"),
     )
+
+
+# Регистрация моделей подсистемы сбора знаний (scraper) в Base.metadata.
+# Нужно для alembic env.py (`from app import models`) и autogenerate.
+from . import models_knowledge  # noqa: E402,F401

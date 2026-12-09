@@ -1,0 +1,94 @@
+"""ИИ-профилировщик преподавателя: bio + отзывы → строгий JSON → досье."""
+from __future__ import annotations
+
+from typing import Any
+
+from ..logging_setup import get_logger
+from .client import GigaChatJSON
+from .prompts import PROFILER_SYSTEM, STUB_PROFILE, build_profiler_user
+from .schemas import TeacherProfileLLM
+
+logger = get_logger("ai.profiler")
+
+FALLBACK_INSTRUCTIONS = [
+    "Оформляй решение по шагам, с пояснением каждого перехода.",
+    "Явно указывай используемые теоремы/формулы и условия их применимости.",
+    "Проверяй размерности и граничные случаи в конце решения.",
+]
+
+
+def _heuristic_strictness(reviews: list[dict[str, Any]]) -> float:
+    ratings = [float(r["rating"]) for r in reviews if r.get("rating") is not None]
+    if not ratings:
+        return 3.0
+    average = sum(ratings) / len(ratings)
+    # 5 звёзд «легко сдавать» → низкая строгость
+    return round(max(1.0, min(5.0, 6.0 - average)), 1)
+
+
+def build_profile(
+    ai: GigaChatJSON,
+    *,
+    full_name: str,
+    department_code: str | None,
+    academic_degree: str | None,
+    bio: str | None,
+    reviews: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Возвращает поля для teachers (без reviews_hash) или None, если профиль бесполезен."""
+    review_texts = [str(r.get("raw_text") or "") for r in reviews if r.get("raw_text")]
+
+    data = ai.complete_json(
+        PROFILER_SYSTEM,
+        build_profiler_user(
+            full_name=full_name,
+            department_code=department_code,
+            academic_degree=academic_degree,
+            bio=bio,
+            reviews=review_texts,
+        ),
+        stub=STUB_PROFILE,
+    )
+
+    try:
+        parsed = TeacherProfileLLM.model_validate(data)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Профиль не прошёл валидацию (%s), использую stub", exc)
+        parsed = TeacherProfileLLM.model_validate(STUB_PROFILE)
+
+    logger.debug("Ответ профилировщика: %r", data)
+
+    instructions = list(parsed.ai_assistant_instructions)
+    if not instructions:
+        # Модель не вернула массив — выводим инструкции из её же выводов (специфично для препода).
+        if parsed.requirements_summary:
+            instructions.append(
+                f"Учитывай требования преподавателя: {parsed.requirements_summary[:200]}"
+            )
+        if parsed.exam_tips:
+            instructions.append(
+                f"Готовь к сдаче с учётом: {parsed.exam_tips[:200]}"
+            )
+        instructions.append("Оформляй решение по шагам с пояснением каждого перехода.")
+    if not instructions:
+        instructions = FALLBACK_INSTRUCTIONS[:3]
+
+    formatted = "\n".join(f"{index}) {text}" for index, text in enumerate(instructions[:4], start=1))
+
+    summary = parsed.requirements_summary.strip()
+    tips = parsed.exam_tips.strip()
+    if not summary and not tips and not review_texts:
+        return None
+
+    if not summary and review_texts:
+        summary = "Основное из отзывов: " + " ".join(text[:200] for text in review_texts[:3])
+
+    return {
+        "teaching_style": parsed.teaching_style,
+        "strictness_score": parsed.strictness_score
+        if ai.available
+        else _heuristic_strictness(reviews),
+        "requirements_summary": summary[:1200] or None,
+        "exam_tips": tips[:1200] or None,
+        "ai_assistant_instructions": formatted[:2000],
+    }

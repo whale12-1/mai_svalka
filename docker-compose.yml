@@ -73,6 +73,33 @@ services:
         # - HTTP_PROXY=http://host.docker.internal:10809
         # - HTTPS_PROXY=http://host.docker.internal:10809
 
+  scraper:
+    build: ./scraper
+    env_file: .env
+    command: python -m scraper scheduler
+    depends_on:
+      - db
+      - redis
+      - backend
+    restart: unless-stopped
+    # Лёгкий сервис: без torch/ML, предохранитель от утечек памяти.
+    mem_limit: 512m
+    ports:
+      - "9100:9100"
+    volumes:
+      - ./scraper:/app
+    environment:
+      - SCRAPER_HEALTH_PORT=9100
+      - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
+
+# ПРИМЕЧАНИЕ ПРО КЭШ HUGGINGFACE:
+# backend и worker скачивают ~3–4.5 ГБ моделей в /root/.cache/huggingface (writable-слой).
+# Для персистентности нужен named volume hf_cache, но его добавление требует ПЕРЕСОЗДАНИЯ
+# контейнеров (docker compose up -d backend worker) и потери кэша. Безопасная процедура
+# описана в docs/01_ARCHITECTURE.md — выполнять только отдельным согласованным шагом.
+# volumes:
+#   - hf_cache:/root/.cache/huggingface
+
 volumes:
   pgdata:
   miniodata:

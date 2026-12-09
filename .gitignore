@@ -24,3 +24,6 @@ miniodata/
 # Системный мусор
 .DS_Store
 Thumbs.db
+
+# Бэкап кэша HuggingFace (см. docs/01_ARCHITECTURE.md)
+.hf_cache_backup/

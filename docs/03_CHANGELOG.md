@@ -1,0 +1,77 @@
+# docs/03_CHANGELOG.md — хронология изменений
+
+## 2026-12-10 — Подсистема сбора знаний МАИ (scraper) + досье преподавателей
+
+Ветка: `feature/scraper`. Все изменения — в рабочем дереве, **коммиты не делались** (git read-only).
+
+### Новое: сервис `scraper` (лёгкий, без ML)
+| Файл | Зачем |
+|---|---|
+| `scraper/Dockerfile` | образ python:3.12-slim, без torch/ML |
+| `scraper/requirements.txt` | httpx, bs4, lxml, markdownify, PyYAML, SQLAlchemy, psycopg2, gigachat, pytest |
+| `scraper/seed/sources.yaml` | декларативный реестр источников (mai.ru + шаблон отзывов) |
+| `scraper/fixtures/demo_site/*` | офлайн-фикстуры для E2E selftest |
+| `scraper/scraper/settings.py` | env → frozen dataclass, нормализация DSN в psycopg2, `verify_ssl` |
+| `scraper/scraper/db.py` | sync engine, короткие сессии (никогда не держим во время HTTP) |
+| `scraper/scraper/models.py` | Core-таблицы (контракт upsert) |
+| `scraper/scraper/repository.py` | SQL: источники, прогоны, страницы, очередь, досье, health-счётчики |
+| `scraper/scraper/scheduler.py` | тики, ручной запуск, профилирование, health-сервер |
+| `scraper/scraper/crawler.py` | обход: frontier, robots, rate-limit, дедуп, файлы, ингест |
+| `scraper/scraper/fetching.py` | httpx-клиент на прогон, retry/backoff, robots, `verify` per-source |
+| `scraper/scraper/ratelimit.py` | 1.5–3 с + джиттер на домен |
+| `scraper/scraper/extract/urls.py` | `canonicalize_url`, `same_site`, детект файлов |
+| `scraper/scraper/extract/html_to_markdown.py` | очистка HTML → Markdown, `content_hash` |
+| `scraper/scraper/extract/links.py` | сбор/разделение ссылок |
+| `scraper/scraper/extract/attachments.py` | потоковое скачивание 64 КБ, spool 1 МБ, лимит, sha256+md5 |
+| `scraper/scraper/extract/dates.py` | парсинг дат (ru + ISO) |
+| `scraper/scraper/adapters/{base,selectors,universal,mai_official,teacher_reviews,__init__}.py` | реестр адаптеров |
+| `scraper/scraper/ai/{client,prompts,schemas,classifier,profiler,__init__}.py` | GigaChat JSON-клиент, валидация, классификатор, профилировщик |
+| `scraper/scraper/teachers/{normalize,resolver,stats,__init__}.py` | ФИО, entity resolution, хэши отзывов |
+| `scraper/scraper/pipeline/{materials,articles,reviews,__init__}.py` | ингест, статьи, отзывы |
+| `scraper/scraper/http/health.py` | stdlib health-сервер `:9100` |
+| `scraper/scraper/__main__.py` | CLI: scheduler/run/seed/profile/reprofile/selftest |
+| `scraper/tests/*` | 8 файлов тестов (URL, ФИО, адаптеры, лимиты, схемы LLM, дедуп, ML-запрет, parity) |
+
+### Новое: backend
+| Файл | Зачем |
+|---|---|
+| `backend/app/models_knowledge.py` | ORM 10 новых таблиц |
+| `backend/alembic/versions/3e56f369acad_scraper_knowledge_base.py` | миграция (+`material_files.file_hash → VARCHAR(64)`) |
+| `backend/app/schemas_knowledge.py` | Pydantic-схемы API |
+| `backend/app/services/materials_service.py` | единая точка создания материала (sha256 + md5-дедуп) |
+| `backend/app/services/teacher_context.py` | in-memory индекс фамилий (падежи, O(1)), досье, статьи |
+| `backend/app/deps.py` | `X-Ingest-Token`, `X-Admin-Token` |
+| `backend/app/routers/directory.py` | `/directory/*` |
+| `backend/app/routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH` |
+| `backend/app/routers/scraper_admin.py` | `/scraper/sources|runs|moderation|health` |
+| `backend/app/routers/ingest.py` | `/internal/ingest/material` |
+| `backend/app/seeds/{__init__,mai_directory}.py` | сид 12 институтов, 69 кафедр, 24 предмета |
+| `backend/tests/test_teacher_detect.py` | проверка падежей/нижнего регистра в `detect_teachers` |
+| `backend/tests/__init__.py` | пакет тестов |
+
+### Изменено
+| Файл | Что именно |
+|---|---|
+| `backend/app/models.py` | `file_hash` → `String(64)`; импорт `models_knowledge` для Alembic |
+| `backend/app/config.py` | `scraper_ingest_token`, `scraper_health_url`, `admin_api_token`, `ai_teacher_context` |
+| `backend/app/main.py` | подключены 4 новых роутера |
+| `backend/app/routers/materials.py` | тело `create_material` вынесено в сервис (контракт не изменён) |
+| `backend/app/ai_service.py` | `ask_gigachat(..., extra_instructions=None)` |
+| `backend/app/routers/search.py` | досье + статьи в `/search/ai`, ключ кэша с версией досье, `asyncio.to_thread` для CPU-bound |
+| `docker-compose.yml` | новый сервис `scraper` (mem_limit 512m, порт 9100), комментарий про `hf_cache` |
+| `.env` | **добавлены** `SCRAPER_INGEST_TOKEN=dev-ingest-token` и закомментированный `ADMIN_API_TOKEN` (существующие ключи не тронуты) |
+| `.gitignore` | добавлены артефакты бэкапа кэша HF |
+
+### Исправленные баги (найдены при верификации)
+1. `ON CONFLICT (file_sha256)` не работал с **частичным** уникальным индексом → добавлен `index_where`.
+2. `gigachat` SDK 0.2.x отдаёт `content` как `[ChatContentPart]`, а не dict → ответ читался как `''` (профили/классификация молча падали в stub).
+3. GigaChat возвращает ключи с **кириллическими гомоглифами** (`ai_assистant_instructions`) → добавлен ремонт имён ключей через `difflib`.
+4. `mai.ru` не проходит TLS-проверку (нет корневого сертификата Минцифры) → `config_json.verify_ssl` / `SCRAPER_VERIFY_SSL`.
+5. В selftest порт фикстур занимался повторно → один сервер на обе фазы.
+6. Созданные на Windows файлы получали CRLF → все **новые** файлы (`scraper/`, `docs/`,
+   `.clinerules`, новые модули backend) приведены к LF; существующие файлы не трогались,
+   чтобы не раздувать diff.
+
+### Новое: документация
+`docs/00_INDEX.md`, `docs/01_ARCHITECTURE.md`, `docs/02_MODULES_OVERVIEW.md`,
+`docs/03_CHANGELOG.md`, `docs/04_SCRAPER_SPEC.md`, `docs/05_CURRENT_STATE.md`, `.clinerules`.

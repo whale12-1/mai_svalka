@@ -3,13 +3,17 @@ from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
 from sqlalchemy import select, func, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-import hashlib
 from pydantic import BaseModel # <-- ДОБАВЛЕНО
 from ..db import get_db
 from ..models import Material, MaterialFile, AnonymousUser
 from ..schemas import MaterialOut, MaterialFileOut, MaterialListOut
 from ..auth import current_user
 from .. import storage
+from ..services.materials_service import (
+    compute_hashes,
+    create_material_record,
+    find_duplicate_file,
+)
 from fastapi.responses import StreamingResponse
 from urllib.parse import quote
 from ..config import settings
@@ -43,50 +47,34 @@ async def create_material(
     user: AnonymousUser = Depends(current_user),
 ):
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
-    m = Material(
-        title=title, description=description, discipline=discipline,
-        institute=institute, course=course, semester=semester,
-        teacher=teacher, type=type, tags=tag_list,
-        uploader_hash=user.token_hash, status="processing", # <-- СРАЗУ СТАВИМ PROCESSING
+
+    payload: list[tuple[str, bytes, str]] = []
+    for f in files or []:
+        payload.append(
+            (
+                f.filename or "file.bin",
+                await f.read(),
+                f.content_type or "application/octet-stream",
+            )
+        )
+
+    saved = await create_material_record(
+        db,
+        title=title,
+        description=description,
+        discipline=discipline,
+        institute=institute,
+        course=course,
+        semester=semester,
+        teacher=teacher,
+        type_=type,
+        tags=tag_list,
+        uploader_hash=user.token_hash,
+        files=payload,
     )
-    db.add(m)
-    await db.flush()
-
-    if files:
-        for f in files:
-            data = await f.read()
-            file_hash = hashlib.md5(data).hexdigest()
-            
-            existing_file = (await db.execute(
-                select(MaterialFile).where(MaterialFile.file_hash == file_hash)
-            )).scalar_one_or_none()
-            
-            if existing_file:
-                print(f"Файл {f.filename} уже есть в базе (дубликат)")
-                continue 
-                
-            key = f"{uuid.uuid4().hex}/{f.filename}"
-            storage.upload(key, data, f.content_type or "application/octet-stream")
-            db.add(MaterialFile(
-                material_id=m.id, filename=f.filename,
-                storage_key=key, size=len(data),
-                file_hash=file_hash,
-                mime_type=f.content_type or "application/octet-stream",
-            ))
-            
-            if f.content_type == "application/pdf" or f.filename.endswith(".pdf"):
-                from ..worker import process_pdf_file
-                process_pdf_file.delay(m.id, key)
-            
-    # Исправляем simple на russian
-    await db.execute(text(
-        "UPDATE materials SET search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,'')) WHERE id = :id"
-    ), {"id": m.id})
-
-    await db.commit()
 
     result = await db.execute(
-        select(Material).where(Material.id == m.id).options(selectinload(Material.files))
+        select(Material).where(Material.id == saved.material_id).options(selectinload(Material.files))
     )
     m = result.scalar_one()
     return _to_out(m)

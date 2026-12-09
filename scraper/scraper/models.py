@@ -1,0 +1,178 @@
+"""SQLAlchemy Core-описания таблиц, с которыми работает scraper.
+
+Полные ORM-модели есть в backend (app/models_knowledge.py); здесь — только нужные
+колонки как единый контракт для INSERT ... ON CONFLICT.
+Parity-тест (tests/test_schema_parity.py) проверяет, что колонки существуют в БД.
+"""
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Integer,
+    MetaData,
+    Numeric,
+    String,
+    Table,
+    Text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+
+metadata = MetaData()
+
+departments = Table(
+    "departments",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("code", String(20)),
+    Column("name", String(200)),
+    Column("institute_id", Integer),
+)
+
+subjects = Table(
+    "subjects",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("canonical_name", String(200)),
+    Column("aliases", JSONB),
+    Column("department_id", Integer),
+)
+
+teachers = Table(
+    "teachers",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("full_name", String(200)),
+    Column("surname", String(100)),
+    Column("normalized_name", String(200)),
+    Column("department_id", Integer),
+    Column("academic_degree", String(200)),
+    Column("official_url", String(600)),
+    Column("subjects_json", JSONB),
+    Column("bio_raw", Text),
+    Column("teaching_style", String(60)),
+    Column("strictness_score", Numeric(3, 1)),
+    Column("requirements_summary", Text),
+    Column("exam_tips", Text),
+    Column("ai_assistant_instructions", Text),
+    Column("reviews_count", Integer),
+    Column("reviews_hash", String(64)),
+    Column("profile_updated_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+)
+
+teacher_reviews = Table(
+    "teacher_reviews",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("teacher_id", Integer),
+    Column("source_id", Integer),
+    Column("source_url", String(1000)),
+    Column("raw_text", Text),
+    Column("rating", Numeric(3, 1)),
+    Column("review_date", Date),
+    Column("review_hash", String(64)),
+    Column("created_at", DateTime(timezone=True)),
+)
+
+web_sources = Table(
+    "web_sources",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("name", String(200)),
+    Column("base_url", String(600)),
+    Column("source_type", String(30)),
+    Column("adapter_name", String(60)),
+    Column("crawl_interval_hours", Integer),
+    Column("max_pages", Integer),
+    Column("allowed_domains", JSONB),
+    Column("config_json", JSONB),
+    Column("is_active", Boolean),
+    Column("last_crawled_at", DateTime(timezone=True)),
+    Column("last_status", String(20)),
+    Column("last_error", Text),
+    Column("run_requested_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+)
+
+crawl_runs = Table(
+    "crawl_runs",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer),
+    Column("trigger", String(20)),
+    Column("started_at", DateTime(timezone=True)),
+    Column("finished_at", DateTime(timezone=True)),
+    Column("status", String(20)),
+    Column("pages_scanned", Integer),
+    Column("pages_changed", Integer),
+    Column("items_created", Integer),
+    Column("items_skipped", Integer),
+    Column("error_summary", Text),
+)
+
+crawled_pages = Table(
+    "crawled_pages",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer),
+    Column("url", String(1000)),
+    Column("title", String(300)),
+    Column("content_hash", String(64)),
+    Column("etag", String(300)),
+    Column("last_modified", String(100)),
+    Column("http_status", Integer),
+    Column("last_crawled_at", DateTime(timezone=True)),
+)
+
+scraped_items_queue = Table(
+    "scraped_items_queue",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer),
+    Column("run_id", Integer),
+    Column("item_kind", String(20)),
+    Column("url", String(1000)),
+    Column("file_url", String(1000)),
+    Column("filename", String(300)),
+    Column("mime_type", String(120)),
+    Column("file_size", Integer),
+    Column("file_sha256", String(64)),
+    Column("file_md5", String(32)),
+    Column("title", String(300)),
+    Column("payload_json", JSONB),
+    Column("ai_classification", JSONB),
+    Column("ai_confidence", Numeric(4, 3)),
+    Column("moderation_status", String(20)),
+    Column("moderation_note", Text),
+    Column("material_id", Integer),
+    Column("reviewed_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+)
+
+knowledge_articles = Table(
+    "knowledge_articles",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer),
+    Column("url", String(1000)),
+    Column("title", String(300)),
+    Column("category", String(40)),
+    Column("content_md", Text),
+    Column("content_hash", String(64)),
+    Column("search_tsv", TSVECTOR),
+    Column("published_at", Date),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+)
+
+material_files = Table(
+    "material_files",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("material_id", Integer),
+    Column("file_hash", String(64)),
+)
