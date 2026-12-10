@@ -31,7 +31,9 @@
 ### 2.1 Загрузка материала пользователем
 `POST /materials` (frontend/bot) → `app/services/materials_service.py`
 → MinIO (`uuid/имя_файла`) + `materials` + `material_files` (sha256, legacy md5 тоже распознаётся)
-→ для PDF `process_pdf_file.delay` → Celery worker → OCR/текст → чанки → эмбеддинги → `document_chunks`.
+→ для PDF/DOCX/TXT/MD/`.doc` `process_document.delay` → Celery worker → текст → чанки → эмбеддинги
+→ `document_chunks`. Если индексировать нечего (`.zip`, картинки), материал сразу `ready`
+с пометкой в `error_message`.
 
 ### 2.2 Сбор материалов парсером
 `scraper` (планировщик) → обход источника → жёсткие фильтры файла (расширение, размер, sha256/md5)
@@ -52,8 +54,10 @@
 4. FTS по `knowledge_articles`;
 5. RAG по `document_chunks` (вектор + FTS + реранкер) → LLM (DeepSeek, резерв GigaChat)
    с блоком досье в системном промпте;
-6. кэш Redis `ai_answer:<md5(q)>:i<inst>:s<subj>:t<teach>:mt<type>:d<версия досье>`
-   (`x` для незаданных фильтров — ответы для разных веток дерева не перемешиваются).
+6. кэш Redis `ai_answer:<md5(q)>:i<inst>:s<subj>:t<teach>:mt<type>:lib<версия библиотеки>:d<версия досье>`
+   (`x` для незаданных фильтров — ответы для разных веток дерева не перемешиваются;
+   `lib` = `count(*):max(updated_at)` по `materials WHERE status='ready'` — после индексации
+   нового материала старый ответ больше не отдаётся).
 
 **Явные фильтры контекста (Фаза 2).** `GET /search/ai` принимает
 `institute_id`, `subject_id`, `teacher_id`, `material_type` (алиасы вроде `дз`
@@ -135,6 +139,29 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 Веб-планировщик Telegram-источники не обслуживает: `repository.due_sources()` содержит
 `source_type <> 'telegram'`, а `crawler.run_source()` отказывается их обходить
 (регрессия закрыта тестом `tests/test_tg_scheduler_isolation.py`).
+
+### 2.6 Индексация файлов в воркере (Фаза 4.0)
+
+`process_document(material_id, storage_key)` — единая задача Celery (`process_pdf_file`
+оставлен обёрткой для задач, уже лежавших в Redis):
+
+1. `services/extractors.detect_kind` — расширение → магические байты → MIME;
+2. извлечение текста: PDF — `PyMuPDF` (+ OCR первых 5 страниц, если текстового слоя нет),
+   DOCX — `zipfile` + `ElementTree` (стандартная библиотека; `python-docx` в образе нет,
+   поэтому тяжёлый образ не пересобирали), TXT/MD — utf-8 → cp1251;
+3. `clean_extracted_text` — NUL/C0, NBSP, мягкий перенос, «ФизикаМеханика» → «Физика Механика»
+   (PostgreSQL не принимает NUL — именно на этом падали материалы в `failed`);
+4. метаданные через LLM, `split_text` (600/100) → эмбеддинги пачками по 16 → `document_chunks`
+   (метаданные коммитятся сразу, чанки — пачками: прогресс виден, локов нет);
+5. `status` + `error_message` в `materials`: `processing` → `ready` | `failed`.
+   `.doc` (Word 97-2003) не индексируется: `ready` + честная пометка, файл скачивается.
+
+Устойчивость: `task_acks_late=True`, `task_reject_on_worker_lost=True`,
+`worker_prefetch_multiplier=1`, `task_time_limit=3600`. Перезапуск воркера больше не теряет
+задачи (раньше 8 PDF «пропали» именно при `restart`). Concurrency остаётся прежней (12),
+поэтому массовую доиндексацию делаем по одному материалу:
+`python -m app.seeds.reprocess_failed [--limit N]` (ставит задачу через HTTP, ждёт статус по БД,
+не грузит torch в отдельный процесс).
 
 ## 3. Схема БД (расширение scraper)
 

@@ -1,5 +1,62 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — Фаза 4.0: доводка бэкенда до идеала (аудит + исправления)
+
+Ветка: `feature/scraper`. Миграция: **`d9a4c1b7e2f5`** (`down_revision` `c4e7a91b2d38`,
+`alembic current` → `d9a4c1b7e2f5 (head)`).
+Контейнеры `backend`/`worker` только перезапущены (`docker compose restart backend worker`);
+образы **не пересобирались**, том `hf_cache` **не пересоздавался**, `docker compose down` не выполнялся.
+`.env` не изменялся: 4 новых параметра описаны в `.env.example` и имеют безопасные дефолты в коде.
+
+### БД и миграции
+| Файл | Что именно |
+|---|---|
+| `backend/alembic/versions/d9a4c1b7e2f5_materials_error_message_and_status.py` | **новый**: `materials.error_message TEXT` (причина падения/пометка «.doc не индексируется»), CHECK `ck_materials_status` (`processing\|ready\|failed`), `ix_materials_status`, `ix_reviews_teacher_date (teacher_id, review_date DESC)`, полный `downgrade` |
+| `backend/app/models.py` | `Material.error_message`, `CheckConstraint`, `updated_at` с `onupdate=func.now()` (было только `server_default`), индекс `ix_materials_status` |
+
+### Воркер: форматы, статусы, устойчивость
+| Файл | Что именно |
+|---|---|
+| `backend/app/services/extractors.py` | **новый (без torch)**: `detect_kind`/`sniff_kind` (расширение → магические байты → MIME), `clean_extracted_text` (NUL/C0, NBSP, мягкий перенос, «ФизикаМеханика»), `split_text`, `extract_pdf_text` (lazy `fitz`), `extract_docx_text` (stdlib `zipfile` + `ElementTree`, `python-docx` в образе нет), `extract_plain_text` (utf-8 → cp1251), `extract_text`; константы `DOC_UNSUPPORTED_NOTE`/`NO_TEXT_NOTE`/`OCR_LIMIT_NOTE`, лимит 2 млн символов |
+| `backend/app/worker.py` | переписан: единый `process_document` (PDF/DOCX/TXT/MD + честная пометка для `.doc`), `process_pdf_file` оставлен совместимой обёрткой для старых задач в Redis; `update_status(material_id, status, error_message)` с `updated_at=now()` и модульным engine (`pool_pre_ping`, вместо `create_engine` на каждый вызов); `acks_late`, `reject_on_worker_lost`, `prefetch_multiplier=1`, `task_time_limit=3600`; `error_message` пишется при любом падении; логирование через `logging` (INFO/ERROR вместо `print`) |
+| `backend/app/services/materials_service.py` | `split_authors()` (разбор «Петербург А.И., Тычинский Ю.Д.»), `_match_teacher` матчит каждого автора отдельно и привязывает первого при `AUTO_LINK_FIRST_AUTHOR`; матч по одной фамилии проверяется на совместимость инициалов (`_initials_compatible`); `match_teacher_id`/`get_directory_cache`/`reset_directory_cache` (публичные обёртки для seed-скриптов и тестов); `create_material_record` ставит `status='processing'` только если задача реально поставлена, `.doc`/`.zip` больше не «висят в processing» |
+| `backend/app/seeds/backfill_material_authors.py` | **новый**: идемпотентная привязка авторов по подписи (dry-run по умолчанию, `--apply`, `--create-missing` — по умолчанию выключен, справочник не засоряем) |
+| `backend/app/seeds/reprocess_failed.py` | **новый**: последовательная доиндексация `failed`-материалов одной командой (`--limit`, `--ids`), постановка задачи по HTTP и ожидание статуса по БД — без импорта `app.worker`/torch |
+
+### API: контракты под Фазу 4 UI, валидация, безопасность
+| Файл | Что именно |
+|---|---|
+| `backend/app/routers/materials.py` | **`GET /materials`** — каталог (`q/status/type/institute_id/subject_id/teacher_id/course/page/page_size`, нормализация типа, 400 на мусор); `status`/`error_message`/`updated_at` в `MaterialOut`; `PATCH /{id}` и `POST /{id}/reprocess` за `require_admin`; `reprocess` ставит в очередь PDF/DOCX/TXT/MD и не «зависает» на `.doc`; скачивание: RFC 6266 (`filename*` + ASCII-фолбэк), `attachment` при `?download=1`, `Content-Length` из объекта MinIO, инкремент `downloads`; лимит размера загрузки `MAX_UPLOAD_MB` (413) |
+| `backend/app/services/downloads.py` | **новый (чистый)**: `content_disposition`, `ascii_fallback_filename` (транслитерация для старых клиентов) |
+| `backend/app/routers/search.py` | `page/page_size` с `ge/le` (регресс: `/search?page=-1` раньше давал **500**), `q` ≤ 1000 символов, `type` нормализуется (400 на мусор), `materials_version()` в ключе Redis (`count(*)+max(updated_at)` по `ready`) — новый PDF виден ИИ-поиску сразу, `debug_context` только при `AI_DEBUG_CONTEXT=true`; `MaterialListOut` дополнен `teacher/institute/course/downloads/status` |
+| `backend/app/routers/tree.py` | `/tree/subjects/{id}/teachers`: `page`/`page_size` + заголовок `X-Total-Count`, `institute_number` в узле (формат ответа не изменился — список) |
+| `backend/app/main.py` | CORS из `CORS_ORIGINS` (список через запятую) + `expose_headers` (`Content-Disposition`, `X-Total-Count`); **`GET /health/ready`** (БД + Redis + MinIO, 503 при деградации), `/health` остался liveness |
+| `backend/app/config.py` | `cors_origins`, `ai_debug_context=False`, `auto_link_first_author=True`, `max_upload_mb=50`, свойство `cors_origin_list` |
+| `backend/app/schemas.py` / `schemas_knowledge.py` | `MaterialPageOut`; поля статуса/ошибки в `MaterialOut`; карточные поля в `MaterialListOut`; `institute_number` в `TeacherNodeOut` |
+
+### Тесты и чистка
+| Файл | Что именно |
+|---|---|
+| `backend/tests/test_extractors.py` | **новый**: DOCX (stdlib), TXT utf-8/cp1251, санитайзер NUL/C0, `split_text` с перекрытием, `Content-Disposition` с кириллицей, PDF-roundtrip (если есть PyMuPDF); проверяет, что torch не импортирован |
+| `backend/tests/test_api_smoke.py` | **новый**: живой HTTP — `/health`, `/health/ready`, `/openapi.json` (наличие `GET /materials`), дерево знаний + `X-Total-Count`, каталог материалов, скачивание (заголовки + размер), регресс `/search?page=-1|page_size=-5` → **422**, CORS-preflight, `/scraper/*`; `--with-ai` для дорогой проверки `/search/ai` |
+| `backend/test_fts.py` | **удалён** (legacy-скрипт вне `tests/`, ссылок в проекте нет) |
+| `.env.example` | 4 новых параметра (`CORS_ORIGINS`, `AI_DEBUG_CONTEXT`, `AUTO_LINK_FIRST_AUTHOR`, `MAX_UPLOAD_MB`); сам `.env` не тронут |
+
+### Результаты проверок (факты)
+| Проверка | Результат |
+|---|---|
+| `alembic current` / `alembic heads` | `d9a4c1b7e2f5 (head)` / `d9a4c1b7e2f5 (head)` |
+| `python -m tests.test_extractors` | **OK** (6/6: docx, plain, sanitizer, split, download_header, pdf) |
+| `python -m tests.test_api_smoke` | **OK** (включая `/search?page=-1` → 422, `GET /materials`, кириллический `Content-Disposition`, `/health/ready`) |
+| `python -m tests.test_chunk_filters` / `test_teacher_detect` / `test_moderation_view` / `test_material_resolve` | **OK** |
+| Переиндексация `#6` (`.doc`) | `ready`, 0 чанков, `error_message` = честная пометка |
+| Переиндексация `#7` (`.docx`) | `ready`, **101 чанк** |
+| Переиндексация `#12` (PDF, 209 стр., 111 NUL-байт) | `ready`, **834 чанка**, `content_text` 366 306 символов, управляющих символов в чанках — 0 |
+| `python -m pytest tests -q` (scraper, полный прогон) | **171 passed in 7.13s** (включая `test_schema_parity` после миграции) |
+| Загрузка `.txt` через `POST /materials` (проверка нового пути) | `processing` → `ready`, 4 чанка, тестовая запись и объект MinIO удалены после проверки |
+| Ключ кэша `/search/ai` | содержит `:lib6:1796907321` — версия библиотеки инвалидирует старый ответ |
+
+
 ## 2026-12-10 — Фаза 3: автосбор из Telegram (Telethon) + полуавтоматическая модерация в боте
 
 Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**.

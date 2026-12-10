@@ -254,6 +254,8 @@ class TeacherNodeOut(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     department_id: int | None = None
     department_code: str | None = None
+    # Номер института — для хлебных крошек «Институт №3 → 307 → Иванов И.И.».
+    institute_number: int | None = None
     teaching_style: str | None = None
     strictness_score: float | None = None
     reviews_count: int = 0

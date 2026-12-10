@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -172,11 +172,13 @@ candidates AS (
     UNION SELECT id FROM same_dept
 )
 SELECT t.id, t.full_name, t.surname, t.aliases, t.department_id,
-       d.code AS department_code, t.teaching_style, t.strictness_score, t.reviews_count,
+       d.code AS department_code, i.number AS institute_number,
+       t.teaching_style, t.strictness_score, t.reviews_count,
        COALESCE(mat.cnt, 0) AS materials_count
 FROM teachers t
 JOIN candidates c ON c.id = t.id
 LEFT JOIN departments d ON d.id = t.department_id
+LEFT JOIN institutes i ON i.id = d.institute_id
 LEFT JOIN mat ON mat.teacher_id = t.id
 ORDER BY COALESCE(mat.cnt, 0) DESC, t.full_name
 LIMIT :lim
@@ -186,11 +188,21 @@ LIMIT :lim
 @router.get("/subjects/{subject_id}/teachers", response_model=list[TeacherNodeOut])
 async def list_subject_teachers(
     subject_id: int,
+    response: Response,
     institute_id: int | None = Query(default=None, ge=1),
     limit: int = Query(default=200, ge=1, le=500),
+    page: int = Query(default=1, ge=1),
+    page_size: int | None = Query(
+        default=None, ge=1, le=500, description="размер страницы (по умолчанию = limit)"
+    ),
     db: AsyncSession = Depends(get_db),
 ):
-    """Преподаватели предмета: по материалам, по `subjects_json` и по кафедре предмета."""
+    """Преподаватели предмета: по материалам, по `subjects_json` и по кафедре предмета.
+
+    Формат ответа — прежний список (обратная совместимость), пагинация через
+    `page`/`page_size`, общее количество — в заголовке `X-Total-Count`
+    (он же проброшен в CORS `expose_headers`). `total` ограничен сверху `limit`.
+    """
     subject = (
         await db.execute(select(Subject).where(Subject.id == subject_id))
     ).scalar_one_or_none()
@@ -222,7 +234,12 @@ async def list_subject_teachers(
         if data.get("strictness_score") is not None:
             data["strictness_score"] = float(data["strictness_score"])
         result.append(TeacherNodeOut(**data))
-    return result
+
+    total = len(result)
+    size = page_size or limit
+    start = (page - 1) * size
+    response.headers["X-Total-Count"] = str(total)
+    return result[start : start + size]
 
 
 # --- 4. Карточка преподавателя ----------------------------------------------

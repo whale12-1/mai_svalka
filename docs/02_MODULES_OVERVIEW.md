@@ -8,14 +8,16 @@
 | `db.py` / `models.py` | async SQLAlchemy, ядро моделей (materials, forum, chunks) |
 | `models_knowledge.py` | ORM новых таблиц (справочники, досье, парсер, статьи) |
 | `ai_service.py` | локальные ML-модели (эмбеддинги, реранкер) + GigaChat |
-| `worker.py` | Celery-задачи OCR/чанкинга/эмбеддингов |
+| `worker.py` | Celery: `process_document` (PDF/DOCX/TXT-MD → чанки + эмбеддинги, OCR-фолбэк для сканов), статусы `processing/ready/failed` + `error_message`, `acks_late`/`reject_on_worker_lost` |
 | `storage.py` | MinIO |
 | `auth.py` / `deps.py` | анонимный cookie-пользователь; `X-Ingest-Token`, `X-Admin-Token` |
 | `services/materials_service.py` | единая точка создания материала (MinIO+БД+Celery) + `resolve_material_links` (привязка к дереву, TTL-кэш справочников) |
 | `services/teacher_context.py` | O(1)-индекс фамилий и прозвищ (`teachers.aliases` + падежи), досье в промпт, статьи |
 | `services/material_types.py` | справочник `materials.type` (включая `homework`/`coursework`) + русские ярлыки вкладок |
+| `services/extractors.py` | **новый (без torch)**: определение формата (расширение/магические байты/MIME), извлечение текста PDF/DOCX/TXT-MD, санитайзер NUL/C0, `split_text` на чанки |
+| `services/downloads.py` | **новый (чистый)**: `Content-Disposition` по RFC 6266 (`filename*` + ASCII-фолбэк для кириллицы) |
 | `services/chunk_filters.py` | явные фильтры контекста `/search/ai`: `SearchFilters`, лестница фолбэка, SQL с CTE `scope` (без torch) |
-| `routers/materials.py` | пользовательская загрузка/скачивание/репроцессинг, `PATCH` с пересчётом привязки |
+| `routers/materials.py` | каталог `GET /materials` (фильтры + пагинация), карточка, скачивание (RFC 6266 + счётчик), загрузка с лимитом; `PATCH`/`reprocess` — только с `X-Admin-Token` |
 | `routers/search.py` | поиск, `/search/ai` (RAG + досье + фильтры дерева) |
 | `routers/directory.py` | `/directory/institutes|departments|subjects` |
 | `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` (в т.ч. `aliases`) |
@@ -25,6 +27,8 @@
 | `routers/ingest.py` | `POST /internal/ingest/material` (только docker-сеть) |
 | `seeds/mai_directory.py` | идемпотентный сид институтов/кафедр/предметов |
 | `seeds/backfill_material_links.py` | **новый**: идемпотентный backfill `materials.{institute_id,subject_id,teacher_id}` по текстовым полям |
+| `seeds/backfill_material_authors.py` | **новый**: разбор многоавторных подписей («Петербург А.И., Тычинский Ю.Д.») и привязка к существующим `teachers` (dry-run по умолчанию, `--apply`, `--create-missing`) |
+| `seeds/reprocess_failed.py` | **новый**: последовательная доиндексация `failed`-материалов одной командой (HTTP + ожидание статуса по БД, без torch) |
 
 | `routers/threads.py`, `votes.py`, `auth.py` | форум, голосования, пользователь |
 

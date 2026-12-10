@@ -1,27 +1,39 @@
-import uuid
-from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
-from sqlalchemy import select, func, text, update
+"""Материалы: каталог, карточка, скачивание файлов, переиндексация.
+
+Изменения относительно исходной версии (доводка перед Фазой 4 UI):
+* появился `GET /materials` — каталог с фильтрами и пагинацией (раньше был только POST);
+* `status`/`error_message` отдаются наружу — UI видит `failed`/`processing`;
+* скачивание собирает RFC 6266-заголовок (`filename*` + ASCII-фолбэк) и считает
+  `downloads`;
+* `PATCH`/`reprocess` закрыты `require_admin` (раньше править мог кто угодно);
+* переиндексация ставит в очередь любой поддерживаемый формат, а не только PDF.
+"""
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-from pydantic import BaseModel # <-- ДОБАВЛЕНО
-from ..db import get_db
-from ..models import Material, MaterialFile, AnonymousUser
-from ..schemas import MaterialOut, MaterialFileOut, MaterialListOut
-from ..auth import current_user
+
 from .. import storage
-from ..services.materials_service import (
-    compute_hashes,
-    create_material_record,
-    find_duplicate_file,
-    resolve_material_links,
-)
-from fastapi.responses import StreamingResponse
-from urllib.parse import quote
+from ..auth import current_user
 from ..config import settings
+from ..db import get_db
+from ..deps import require_admin
+from ..models import AnonymousUser, Material, MaterialFile
+from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut
+from ..services import extractors
+from ..services.downloads import content_disposition
+from ..services.material_types import normalize_material_type
+from ..services.materials_service import create_material_record, resolve_material_links
 
 router = APIRouter(prefix="/materials", tags=["materials"])
 
-# Схема для PATCH-запроса
+STATUSES = ("processing", "ready", "failed")
+#: Единственный MIME, который отдаём `inline` (PDF читается в браузере).
+INLINE_MIME = "application/pdf"
+
+
 class MaterialUpdate(BaseModel):
     title: str | None = None
     description: str | None = None
@@ -36,6 +48,41 @@ class MaterialUpdate(BaseModel):
     subject_id: int | None = None
     teacher_id: int | None = None
 
+
+def _to_list(m: Material) -> MaterialListOut:
+    return MaterialListOut(
+        id=m.id,
+        title=m.title,
+        teacher=m.teacher or "",
+        discipline=m.discipline or "",
+        institute=m.institute or "",
+        type=m.type,
+        tags=m.tags or [],
+        score=m.score or 0,
+        downloads=m.downloads or 0,
+        status=m.status or "ready",
+        course=m.course,
+        created_at=m.created_at,
+    )
+
+
+def _to_out(m: Material) -> MaterialOut:
+    return MaterialOut(
+        id=m.id, title=m.title, description=m.description,
+        discipline=m.discipline, institute=m.institute,
+        course=m.course, semester=m.semester, teacher=m.teacher,
+        type=m.type, tags=m.tags, score=m.score, views=m.views,
+        downloads=m.downloads, created_at=m.created_at,
+        institute_id=m.institute_id, subject_id=m.subject_id, teacher_id=m.teacher_id,
+        status=m.status or "ready", error_message=m.error_message, updated_at=m.updated_at,
+        files=[
+            MaterialFileOut(
+                id=f.id, filename=f.filename, size=f.size,
+                mime_type=f.mime_type, url=f"/api/materials/download/{f.storage_key}",
+            ) for f in m.files
+        ],
+    )
+
 @router.post("", response_model=MaterialOut, status_code=201)
 async def create_material(
     title: str = Form(...),
@@ -46,8 +93,8 @@ async def create_material(
     semester: int | None = Form(None),
     teacher: str = Form(""),
     type: str = Form("other"),
-    tags: str = Form(""), 
-    files: list[UploadFile] = File(default=[]), 
+    tags: str = Form(""),
+    files: list[UploadFile] = File(default=[]),
     institute_id: int | None = Form(None),
     subject_id: int | None = Form(None),
     teacher_id: int | None = Form(None),
@@ -55,13 +102,20 @@ async def create_material(
     user: AnonymousUser = Depends(current_user),
 ):
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+    limit_bytes = max(1, settings.max_upload_mb) * 1024 * 1024
 
     payload: list[tuple[str, bytes, str]] = []
     for f in files or []:
+        data = await f.read()
+        if len(data) > limit_bytes:
+            raise HTTPException(
+                413,
+                f"Файл {f.filename or 'file.bin'} больше {settings.max_upload_mb} МБ",
+            )
         payload.append(
             (
                 f.filename or "file.bin",
-                await f.read(),
+                data,
                 f.content_type or "application/octet-stream",
             )
         )
@@ -87,20 +141,78 @@ async def create_material(
     result = await db.execute(
         select(Material).where(Material.id == saved.material_id).options(selectinload(Material.files))
     )
-    m = result.scalar_one()
-    return _to_out(m)
+    return _to_out(result.scalar_one())
 
-# --- НОВЫЙ ЭНДПОИНТ ДЛЯ РЕДАКТИРОВАНИЯ ---
-@router.patch("/{mid}", response_model=MaterialOut)
-async def update_material(
-    mid: int, 
-    data: MaterialUpdate, 
-    db: AsyncSession = Depends(get_db)
+
+@router.get("", response_model=MaterialPageOut, summary="Каталог материалов (фильтры + пагинация)")
+async def list_materials(
+    q: str | None = Query(default=None, max_length=200, description="поиск по названию/описанию/автору"),
+    status: str | None = Query(default=None, description="ready|processing|failed"),
+    type: str | None = Query(default=None, description="lecture|lab|test|exam|report|homework|coursework|other"),
+    institute_id: int | None = Query(default=None, ge=1),
+    subject_id: int | None = Query(default=None, ge=1),
+    teacher_id: int | None = Query(default=None, ge=1),
+    course: int | None = Query(default=None, ge=1, le=6),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
 ):
+    """Лента/каталог для UI: единственный эндпоинт материалов с `total/page/page_size`."""
+    stmt = select(Material)
+
+    if status:
+        if status not in STATUSES:
+            raise HTTPException(400, f"Unknown status: {status}")
+        stmt = stmt.where(Material.status == status)
+    if type:
+        normalized = normalize_material_type(type)
+        if normalized is None:
+            raise HTTPException(400, f"Unknown material type: {type}")
+        stmt = stmt.where(Material.type == normalized)
+    if institute_id is not None:
+        stmt = stmt.where(Material.institute_id == institute_id)
+    if subject_id is not None:
+        stmt = stmt.where(Material.subject_id == subject_id)
+    if teacher_id is not None:
+        stmt = stmt.where(Material.teacher_id == teacher_id)
+    if course is not None:
+        stmt = stmt.where(Material.course == course)
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Material.title.ilike(pattern),
+                Material.description.ilike(pattern),
+                Material.teacher.ilike(pattern),
+                Material.discipline.ilike(pattern),
+            )
+        )
+
+    total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+    rows = (
+        await db.execute(
+            stmt.order_by(Material.created_at.desc(), Material.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+
+    return MaterialPageOut(
+        items=[_to_list(m) for m in rows], total=int(total), page=page, page_size=page_size
+    )
+
+
+@router.patch("/{mid}", response_model=MaterialOut, dependencies=[Depends(require_admin)])
+async def update_material(
+    mid: int,
+    data: MaterialUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Ручная правка карточки. Раньше была без авторизации — правил кто угодно."""
     m = await db.get(Material, mid)
     if not m:
         raise HTTPException(404, "Material not found")
-        
+
     update_data = data.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         setattr(m, key, value)
@@ -126,64 +238,48 @@ async def update_material(
 
     # Обновляем FTS-индекс после изменения
     await db.execute(text("""
-        UPDATE materials 
-        SET search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,'')) 
+        UPDATE materials
+        SET search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,''))
         WHERE id = :id
     """), {"id": mid})
 
     await db.commit()
-    
-    # Возвращаем обновленный материал
+
     result = await db.execute(
         select(Material).where(Material.id == mid).options(selectinload(Material.files))
     )
-    m = result.scalar_one()
-    return _to_out(m)
+    return _to_out(result.scalar_one())
 
-@router.get("/{mid}", response_model=MaterialOut)
-async def get_material(mid: int, db: AsyncSession = Depends(get_db)):
-    m = (await db.execute(
-        select(Material).where(Material.id == mid).options(selectinload(Material.files))
-    )).scalar_one_or_none()
-    if not m:
-        raise HTTPException(404)
-    
-    await db.execute(update(Material).where(Material.id == mid).values(views=Material.views + 1))
-    await db.commit()
-    
-    m.views += 1
-    return _to_out(m)
 
-def _to_out(m: Material) -> MaterialOut:
-    return MaterialOut(
-        id=m.id, title=m.title, description=m.description,
-        discipline=m.discipline, institute=m.institute,
-        course=m.course, semester=m.semester, teacher=m.teacher,
-        type=m.type, tags=m.tags, score=m.score, views=m.views,
-        downloads=m.downloads, created_at=m.created_at,
-        institute_id=m.institute_id, subject_id=m.subject_id, teacher_id=m.teacher_id,
-        files=[
-            MaterialFileOut(
-                id=f.id, filename=f.filename, size=f.size,
-                mime_type=f.mime_type, url=f"/api/materials/download/{f.storage_key}",
-            ) for f in m.files
-        ],
-    )
-
-@router.get("/download/{key:path}")
-async def download_file(key: str, db: AsyncSession = Depends(get_db)):
+@router.get("/download/{key:path}", summary="Скачивание файла материала")
+async def download_file(
+    key: str,
+    download: bool = Query(default=False, description="True — отдать как вложение (attachment)"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Отдаёт файл из MinIO. Заголовок по RFC 6266: `filename*` + ASCII-фолбэк."""
     file_record = (await db.execute(
         select(MaterialFile).where(MaterialFile.storage_key == key)
     )).scalar_one_or_none()
-    
+
     if not file_record:
         raise HTTPException(404, "File not found")
-    
+
     try:
         response = storage.client().get_object(settings.minio_bucket, key)
     except Exception:
         raise HTTPException(404, "File not found in storage")
-        
+
+    # PDF удобнее читать в браузере, всё остальное — скачивать.
+    inline = bool(not download and (file_record.mime_type or "") == INLINE_MIME)
+    headers = {"Content-Disposition": content_disposition(file_record.filename, inline=inline)}
+    try:
+        content_length = response.headers.get("Content-Length")
+    except Exception:  # noqa: BLE001 — у некоторых ответов нет headers
+        content_length = None
+    if content_length:
+        headers["Content-Length"] = str(content_length)
+
     def iter_file():
         try:
             for chunk in response.stream(64 * 1024):
@@ -192,31 +288,73 @@ async def download_file(key: str, db: AsyncSession = Depends(get_db)):
             response.close()
             response.release_conn()
 
-    filename_encoded = quote(file_record.filename)
-    
+    # Счётчик скачиваний: раньше `downloads` всегда оставался нулём.
+    await db.execute(
+        update(Material)
+        .where(Material.id == file_record.material_id)
+        .values(downloads=Material.downloads + 1)
+    )
+    await db.commit()
+
     return StreamingResponse(
-        iter_file(), 
-        media_type=file_record.mime_type,
-        headers={"Content-Disposition": f"inline; filename*=UTF-8''{filename_encoded}"}
+        iter_file(), media_type=file_record.mime_type, headers=headers
     )
 
-@router.post("/{mid}/reprocess")
+
+@router.get("/{mid}", response_model=MaterialOut)
+async def get_material(mid: int, db: AsyncSession = Depends(get_db)):
+    m = (await db.execute(
+        select(Material).where(Material.id == mid).options(selectinload(Material.files))
+    )).scalar_one_or_none()
+    if not m:
+        raise HTTPException(404)
+
+    await db.execute(update(Material).where(Material.id == mid).values(views=Material.views + 1))
+    await db.commit()
+
+    m.views += 1
+    return _to_out(m)
+
+
+@router.post("/{mid}/reprocess", dependencies=[Depends(require_admin)])
 async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
+    """Переиндексация: PDF/DOCX/TXT/MD (и `.doc` → честная пометка без чанков).
+
+    Статус `processing` ставится только если хотя бы один файл реально попал в
+    очередь — раньше для `.doc`/`.docx` материал навсегда оставался в `processing`.
+    """
     m = await db.get(Material, mid)
     if not m:
         raise HTTPException(404, "Material not found")
-        
-    files = (await db.execute(select(MaterialFile).where(MaterialFile.material_id == mid))).scalars().all()
-    
+
+    files = (await db.execute(
+        select(MaterialFile).where(MaterialFile.material_id == mid).order_by(MaterialFile.id)
+    )).scalars().all()
     if not files:
         raise HTTPException(400, "No files found for this material")
 
+    queued: list[str] = []
+    for f in files:
+        kind = extractors.detect_kind(f.filename, f.mime_type)
+        if kind not in extractors.INDEXABLE_KINDS:
+            continue
+        from ..worker import process_document
+
+        process_document.delay(m.id, f.storage_key)
+        queued.append(f.filename)
+
+    if not queued:
+        raise HTTPException(
+            400, "Нет файлов, поддерживаемых для индексации (.pdf/.docx/.txt/.doc)"
+        )
+
     m.status = "processing"
+    m.error_message = None
     await db.commit()
 
-    for f in files:
-        if f.mime_type == "application/pdf" or f.filename.endswith(".pdf"):
-            from ..worker import process_pdf_file
-            process_pdf_file.delay(m.id, f.storage_key)
+    return {
+        "status": "ok",
+        "queued": queued,
+        "message": f"Reprocessing started for {len(queued)} file(s)",
+    }
 
-    return {"status": "ok", "message": f"Reprocessing started for {len(files)} files"}

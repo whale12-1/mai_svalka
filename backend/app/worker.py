@@ -1,185 +1,250 @@
-import io
-import re
-import asyncio
-import fitz
+"""Celery-воркер: индексация файлов материала (PDF/DOCX/TXT → чанки + эмбеддинги).
+
+Пайплайн одного файла:
+1. скачать объект из MinIO;
+2. определить формат (`app.services.extractors`) и извлечь текст
+   (для PDF — с OCR-фолбэком на первые страницы);
+3. почистить текст, вытащить метаданные через LLM, нарезать на чанки;
+4. записать чанки пачками (короткие транзакции, без «idle in transaction»);
+5. проставить `status` + `error_message` в `materials`.
+
+Правила проекта, которые здесь соблюдаются:
+* транзакция не держится во время эмбеддингов/HTTP (метаданные коммитятся сразу,
+  чанки пишутся пачками по 16 — прогресс виден в БД, локов нет);
+* тексты чистятся от NUL и C0 до записи (PostgreSQL такие байты не принимает);
+* `acks_late` + `reject_on_worker_lost`: если воркер перезапустили/уронили,
+  задача вернётся в очередь, а не потеряется (так в декабре 2026 «пропали» 8 PDF);
+* `.doc` (Word 97-2003) не индексируется — в образе нет конвертера. Материал
+  получает `status='ready'` + честную пометку в `error_message`, файл доступен
+  для скачивания. `python-docx` тоже нет, поэтому DOCX читается стандартной
+  библиотекой (`zipfile` + XML) — тяжёлый образ с PyTorch не пересобираем.
+"""
+from __future__ import annotations
+
+import logging
+
 import pytesseract
-from pdf2image import convert_from_bytes
 from celery import Celery
-from sqlalchemy import text, create_engine
-from .config import settings
+from pdf2image import convert_from_bytes
+from sqlalchemy import create_engine, text
+
 from . import storage
-from .ai_service import get_embeddings, extract_metadata_sync
+from .ai_service import extract_metadata_sync, get_embeddings
+from .config import settings
+from .services import extractors
+
+logger = logging.getLogger(__name__)
 
 celery_app = Celery("hub", broker=settings.redis_url, backend=settings.redis_url)
-
-# PostgreSQL не принимает NUL (0x00) в текстовых параметрах, а реальные PDF МАИ
-# (например, учебные пособия кафедры 801) содержат такие байты после извлечения
-# текста. Остальные управляющие символы C0 (кроме \t и \n) тоже вырезаем.
-_CONTROL_CHARS = {code: None for code in range(0x20) if code not in (0x09, 0x0A)}
+celery_app.conf.update(
+    # At-least-once: задача подтверждается после выполнения.
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
+    task_track_started=True,
+    # Реальный PDF на 800 чанков индексируется ~15 минут; час — с запасом.
+    task_time_limit=3600,
+    task_soft_time_limit=3300,
+    broker_connection_retry_on_startup=True,
+)
 
 # Батч эмбеддингов: реальные PDF МАИ дают 400–900 чанков, поштучный encode()
 # на CPU занимает ~14 с на чанк. Пачка из 16 ускоряет обработку на порядок.
 EMBED_BATCH_SIZE = 16
+# OCR для сканов: не больше стольких первых страниц (RAM + время).
+OCR_MAX_PAGES = 5
+# Меньше символов — считаем, что текстового слоя нет и нужен OCR.
+MIN_TEXT_CHARS = 100
 
-def update_status(material_id: int, status: str):
-    """Вспомогательная функция для безопасного обновления статуса в БД."""
+_engine = None
+
+
+def _db_engine():
+    """Один sync-engine на процесс (раньше создавался на каждый вызов статуса)."""
+    global _engine
+    if _engine is None:
+        sync_url = settings.database_url.replace(
+            "postgresql+asyncpg://", "postgresql+psycopg2://"
+        )
+        _engine = create_engine(sync_url, pool_pre_ping=True, pool_recycle=1800)
+    return _engine
+
+
+def update_status(material_id: int, status: str, error_message: str | None = None) -> None:
+    """Обновляет статус и `updated_at` (от него зависит версия кэша `/search/ai`)."""
     try:
-        sync_db_url = settings.database_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
-        engine = create_engine(sync_db_url)
-        with engine.begin() as conn:
-            conn.execute(text("UPDATE materials SET status = :status WHERE id = :id"), {"status": status, "id": material_id})
-    except Exception as e:
-        print(f"Не удалось обновить статус на {status}: {e}")
+        with _db_engine().begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE materials SET status = :status, error_message = :err, "
+                    "updated_at = now() WHERE id = :id"
+                ),
+                {"status": status, "err": error_message, "id": material_id},
+            )
+    except Exception as exc:  # noqa: BLE001 — из-за статуса воркер падать не должен
+        logger.error(
+            "Не удалось обновить статус материала %s на %s: %s", material_id, status, exc
+        )
 
-def clean_extracted_text(text: str) -> str:
-    text = text.translate(_CONTROL_CHARS)
-    text = re.sub(r'([а-я])([А-Я])', r'\1 \2', text)
-    text = re.sub(r' +', ' ', text)
-    return text
 
-def split_text(text: str, chunk_size: int = 600, overlap: int = 100) -> list[str]:
-    paragraphs = text.split('\n\n')
-    chunks = []
-    current_chunk = ""
-    for p in paragraphs:
-        if len(p) > chunk_size:
-            if current_chunk:
-                chunks.append(current_chunk.strip())
-            for i in range(0, len(p), chunk_size - overlap):
-                chunks.append(p[i:i+chunk_size].strip())
-            current_chunk = ""
-        elif len(current_chunk) + len(p) < chunk_size:
-            current_chunk += p + "\n\n"
-        else:
-            if current_chunk:
-                chunks.append(current_chunk.strip())
-            current_chunk = p + "\n\n"
-    if current_chunk:
-        chunks.append(current_chunk.strip())
-    return chunks
+# Обратная совместимость: воркер исторически экспортировал эти функции.
+clean_extracted_text = extractors.clean_extracted_text
+split_text = extractors.split_text
 
-@celery_app.task
-def process_pdf_file(material_id: int, storage_key: str):
-    update_status(material_id, 'processing')
-    
+
+def _download(storage_key: str) -> bytes:
+    response = storage.client().get_object(settings.minio_bucket, storage_key)
     try:
-        # 1. Скачиваем файл
-        try:
-            response = storage.client().get_object(settings.minio_bucket, storage_key)
-            pdf_bytes = response.read()
-            response.close()
-            response.release_conn()
-        except Exception as e:
-            print(f"Ошибка скачивания: {e}")
-            update_status(material_id, 'failed')
-            return
+        return response.read()
+    finally:
+        response.close()
+        response.release_conn()
 
-        extracted_text = ""
-        try:
-            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            for page in doc:
-                extracted_text += page.get_text("text") + "\n\n"
-            doc.close()
-        except Exception as e:
-            print(f"Ошибка парсинга PDF: {e}")
-            extracted_text = ""
 
-        # 2. OCR для сканов
-        if len(extracted_text.strip()) < 100:
-            print("Текстовый слой отсутствует или слишком мал. Запускаю OCR...")
-            try:
-                images = convert_from_bytes(pdf_bytes, dpi=200, first_page=1, last_page=5)
-                ocr_text_for_meta = ""
-                for img in images:
-                    ocr_text_for_meta += pytesseract.image_to_string(img, lang='rus+eng') + "\n\n"
-                extracted_text = ocr_text_for_meta
-            except Exception as e:
-                print(f"Ошибка OCR: {e}")
-                update_status(material_id, 'failed')
-                return
-        
-        extracted_text = clean_extracted_text(extracted_text)
-        
-        if not extracted_text.strip():
-             print("Текст не извлечен вообще.")
-             update_status(material_id, 'failed')
-             return
+def _extract_pdf(pdf_bytes: bytes) -> tuple[str, str | None]:
+    """Текстовый слой PDF; если он пуст/крошечный — OCR первых страниц."""
+    text = extractors.extract_pdf_text(pdf_bytes)
+    if len(text.strip()) >= MIN_TEXT_CHARS:
+        return text, None
 
-        print(f"Анализ метаданных для материала {material_id}...")
-        ai_meta = extract_metadata_sync(extracted_text)
-        
-        ai_title = ai_meta.get("title", "")
-        ai_disc = ai_meta.get("discipline", "")
-        ai_teacher = ai_meta.get("teacher", "")
-        ai_course = ai_meta.get("course")
+    logger.info("Текстовый слой отсутствует или мал — запускаю OCR (%s стр.)", OCR_MAX_PAGES)
+    images = convert_from_bytes(pdf_bytes, dpi=200, first_page=1, last_page=OCR_MAX_PAGES)
+    ocr_text = "".join(
+        pytesseract.image_to_string(image, lang="rus+eng") + "\n\n" for image in images
+    )
+    return ocr_text, extractors.OCR_LIMIT_NOTE.format(pages=OCR_MAX_PAGES)
 
-        # 4. Нарезаем на чанки
-        raw_chunks = split_text(extracted_text)
-        chunks = [c for c in raw_chunks if len(c.strip()) > 10]
-        
-        if not chunks:
-            print("Ошибка: после нарезки не осталось валидных чанков.")
-            update_status(material_id, 'failed')
-            return
-            
-        print(f"Файл разбит на {len(chunks)} чанков.")
 
-        # 5. Сохраняем в БД
-        sync_db_url = settings.database_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
-        engine = create_engine(sync_db_url)
-        
-        # Две КОРОТКИЕ транзакции (правило проекта: не держать транзакцию при долгих
-        # операциях). Иначе UPDATE materials висит минутами, пока считаются эмбеддинги,
-        # и блокирует backfill/правки (в pg_stat_activity — `idle in transaction`).
-        with engine.begin() as conn:
-            conn.execute(text("DELETE FROM document_chunks WHERE material_id = :id"), {"id": material_id})
-            conn.execute(text("""
+def _index_text(
+    material_id: int,
+    storage_key: str,
+    extracted_text: str,
+    note: str | None = None,
+) -> None:
+    """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`."""
+    extracted_text = extractors.clean_extracted_text(extracted_text)
+
+    if not extracted_text.strip():
+        logger.warning("Материал %s: текст не извлечён вообще", material_id)
+        update_status(material_id, "failed", extractors.NO_TEXT_NOTE)
+        return
+
+    logger.info("Анализ метаданных для материала %s...", material_id)
+    ai_meta = extract_metadata_sync(extracted_text)
+    ai_title = ai_meta.get("title", "")
+    ai_disc = ai_meta.get("discipline", "")
+    ai_teacher = ai_meta.get("teacher", "")
+    ai_course = ai_meta.get("course")
+
+    raw_chunks = extractors.split_text(extracted_text)
+    chunks = [chunk for chunk in raw_chunks if len(chunk.strip()) > 10]
+    if not chunks:
+        logger.warning("Материал %s: после нарезки не осталось валидных чанков", material_id)
+        update_status(material_id, "failed", "После нарезки не осталось валидных чанков.")
+        return
+
+    logger.info("Материал %s: файл разбит на %s чанков", material_id, len(chunks))
+
+    engine = _db_engine()
+
+    # Две КОРОТКИЕ транзакции (правило проекта: не держать транзакцию при долгих
+    # операциях). Иначе UPDATE materials висит минутами, пока считаются эмбеддинги,
+    # и блокирует backfill/правки (в pg_stat_activity — `idle in transaction`).
+    with engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM document_chunks WHERE material_id = :id"), {"id": material_id}
+        )
+        conn.execute(
+            text(
+                """
                 UPDATE materials
                 SET content_text = :extracted_text,
                     title = CASE WHEN title = '' OR title IS NULL THEN :ai_title ELSE title END,
                     discipline = CASE WHEN discipline = '' OR discipline IS NULL THEN :ai_disc ELSE discipline END,
                     teacher = CASE WHEN teacher = '' OR teacher IS NULL THEN :ai_teacher ELSE teacher END,
                     course = CASE WHEN course IS NULL THEN :ai_course ELSE course END,
+                    error_message = NULL,
                     search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,'') || ' ' || :extracted_text)
                 WHERE id = :id
-            """), {
+                """
+            ),
+            {
                 "extracted_text": extracted_text,
                 "id": material_id,
                 "ai_title": ai_title,
                 "ai_disc": ai_disc,
                 "ai_teacher": ai_teacher,
                 "ai_course": ai_course,
-            })
-            meta = conn.execute(
-                text("SELECT title, discipline FROM materials WHERE id = :id"), {"id": material_id}
-            ).fetchone()
+            },
+        )
+        meta = conn.execute(
+            text("SELECT title, discipline FROM materials WHERE id = :id"), {"id": material_id}
+        ).fetchone()
 
-        final_title = (meta[0] if meta and meta[0] else "") or "Без названия"
-        final_disc = (meta[1] if meta and meta[1] else "") or "Общее"
-        context_header = f"Предмет: {final_disc}. Документ: {final_title}.\n\n"
+    final_title = (meta[0] if meta and meta[0] else "") or "Без названия"
+    final_disc = (meta[1] if meta and meta[1] else "") or "Общее"
+    context_header = f"Предмет: {final_disc}. Документ: {final_title}.\n\n"
 
-        # Эмбеддинги считаем ВНЕ транзакции, чанки пишем пачками (короткий коммит на пачку):
-        # прогресс виден в БД, блокировки не держатся, падение не теряет всё.
-        contextualized = [context_header + chunk for chunk in chunks]
-        inserted = 0
-        for start in range(0, len(contextualized), EMBED_BATCH_SIZE):
-            batch = contextualized[start : start + EMBED_BATCH_SIZE]
-            vectors = get_embeddings(batch)
-            with engine.begin() as conn:
-                for chunk, vector in zip(batch, vectors):
-                    conn.execute(text("""
+    # Эмбеддинги считаем ВНЕ транзакции, чанки пишем пачками (короткий коммит на
+    # пачку): прогресс виден в БД, блокировки не держатся, падение не теряет всё.
+    contextualized = [context_header + chunk for chunk in chunks]
+    for start in range(0, len(contextualized), EMBED_BATCH_SIZE):
+        batch = contextualized[start : start + EMBED_BATCH_SIZE]
+        vectors = get_embeddings(batch)
+        with engine.begin() as conn:
+            for chunk, vector in zip(batch, vectors):
+                conn.execute(
+                    text(
+                        """
                         INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
                         VALUES (:mid, :content, :vec, to_tsvector('russian', :content))
-                    """), {
-                        "mid": material_id,
-                        "content": chunk,
-                        "vec": str(vector),
-                    })
-            inserted += len(batch)
+                        """
+                    ),
+                    {"mid": material_id, "content": chunk, "vec": str(vector)},
+                )
 
-        update_status(material_id, 'ready')
-        print(f"Файл {storage_key} успешно обработан. Всего чанков: {len(chunks)}.")
+    update_status(material_id, "ready", note)
+    logger.info("Файл %s успешно обработан. Всего чанков: %s.", storage_key, len(chunks))
 
-    except Exception as e:
-        print(f"Критическая ошибка при обработке {material_id}: {e}")
-        update_status(material_id, 'failed')
+
+def _process(material_id: int, storage_key: str) -> None:
+    """Синхронная обработка одного файла — общая для обеих задач Celery."""
+    update_status(material_id, "processing")
+
+    try:
+        data = _download(storage_key)
+        kind = extractors.detect_kind(storage_key, None, data)
+
+        if kind == extractors.KIND_DOC:
+            # Индексировать нечем, но и «ломать» материал нельзя: он скачивается.
+            update_status(material_id, "ready", extractors.DOC_UNSUPPORTED_NOTE)
+            logger.info("Материал %s: .doc не индексируется (нет конвертера)", material_id)
+            return
+
+        if kind == extractors.KIND_OTHER:
+            update_status(material_id, "ready", extractors.UNSUPPORTED_NOTE)
+            logger.info("Материал %s: формат не индексируется (%s)", material_id, kind)
+            return
+
+        if kind == extractors.KIND_PDF:
+            extracted_text, note = _extract_pdf(data)
+        else:
+            extracted_text, note = extractors.extract_text(kind, data)
+
+        _index_text(material_id, storage_key, extracted_text, note)
+
+    except Exception as exc:  # noqa: BLE001 — статус обязан отражать любую ошибку
+        logger.exception("Ошибка обработки материала %s (файл %s)", material_id, storage_key)
+        update_status(material_id, "failed", f"{type(exc).__name__}: {exc}"[:1000])
+
+
+@celery_app.task(name="app.worker.process_document")
+def process_document(material_id: int, storage_key: str) -> None:
+    """Единая точка индексации: PDF, DOCX, TXT/MD + честная пометка для .doc."""
+    _process(material_id, storage_key)
+
+
+@celery_app.task(name="app.worker.process_pdf_file")
+def process_pdf_file(material_id: int, storage_key: str) -> None:
+    """Совместимость: в очереди Redis могли остаться задачи со старым именем."""
+    _process(material_id, storage_key)

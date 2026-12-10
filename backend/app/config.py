@@ -21,6 +21,26 @@ class Settings(BaseSettings):
     # Подмешивать досье преподавателей в /search/ai.
     ai_teacher_context: bool = True
 
+    # --- Фронтенд и отладка (значения по умолчанию безопасны для локалки) ---
+    # Источники CORS через запятую: «http://localhost:5173,https://hub.example».
+    cors_origins: str = "http://localhost:5173"
+    # Отдавать ли в /search/ai служебный `debug_context` (сырые чанки). В проде — False.
+    ai_debug_context: bool = False
+    # Привязывать первого найденного автора, если в строке «Иванов И.И., Петров П.П.»
+    # распознано несколько преподавателей (иначе teacher_id остаётся NULL).
+    auto_link_first_author: bool = True
+    # Максимальный размер одного загружаемого файла, МБ.
+    max_upload_mb: int = 50
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """`CORS_ORIGINS` как список без пустых элементов и хвостовых слэшей."""
+        return [
+            origin.strip().rstrip("/")
+            for origin in str(self.cors_origins).split(",")
+            if origin and origin.strip()
+        ]
+
     # --- LLM-провайдер: deepseek (основной) | gigachat (резерв) ---
     # Смена значения подхватывается только после пересоздания контейнеров
     # (docker compose up -d backend worker), поэтому кэш HF живёт в named volume hf_cache.

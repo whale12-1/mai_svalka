@@ -1,6 +1,6 @@
 from datetime import datetime
 from sqlalchemy import (
-    String, Text, Integer, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, func
+    String, Text, Integer, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, CheckConstraint, func
 )
 from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -44,6 +44,9 @@ class Material(Base):
         String(64), ForeignKey("anonymous_users.token_hash"), nullable=True
     )
     status: Mapped[str] = mapped_column(String(20), default="ready")  # ready|processing|failed
+    # Причина последней неудачи индексации / честная пометка («формат .doc не
+    # индексируется»). NULL у успешно проиндексированных материалов.
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     content_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # content_vector = mapped_column(Vector(384), nullable=True)
     search_tsv = mapped_column(TSVECTOR, nullable=True)
@@ -53,7 +56,9 @@ class Material(Base):
     score: Mapped[int] = mapped_column(Integer, default=0)  # сумма голосов
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
     files: Mapped[list["MaterialFile"]] = relationship(back_populates="material", cascade="all, delete-orphan")
 
@@ -67,6 +72,11 @@ class Material(Base):
         Index("ix_materials_subject_teacher", "subject_id", "teacher_id"),
         # предметы института.
         Index("ix_materials_institute_subject", "institute_id", "subject_id"),
+        # Лента материалов и фильтр по статусу (миграция d9a4c1b7e2f5).
+        Index("ix_materials_status", "status"),
+        CheckConstraint(
+            "status IN ('processing', 'ready', 'failed')", name="ck_materials_status"
+        ),
         # Строку про ix_materials_vector удаляем!
     )
 

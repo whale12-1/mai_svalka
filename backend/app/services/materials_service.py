@@ -21,7 +21,9 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import storage
+from ..config import settings
 from ..models import Material, MaterialFile
+from . import extractors
 from .teacher_context import nickname_forms, surname_stems
 
 
@@ -98,6 +100,19 @@ def normalize_lookup_key(value: str | None) -> str:
     text_value = str(value or "").strip().lower().replace("ё", "е")
     text_value = re.sub(r"[^а-яa-z0-9\- ]", " ", text_value)
     return re.sub(r"\s+", " ", text_value).strip()
+
+
+# Авторы в подписях PDF: «Петербург А.И., Тычинский Ю.Д.», «Иванов и Петров».
+_AUTHOR_SPLIT_RE = re.compile(r"[,;/]+|\s+(?:и|and)\s+", re.IGNORECASE)
+
+
+def split_authors(value: str | None) -> list[str]:
+    """Разбивает строку авторов на отдельных людей, отбрасывая пустые обрывки."""
+    raw = str(value or "").strip()
+    if not raw:
+        return []
+    parts = [part.strip(" .;:") for part in _AUTHOR_SPLIT_RE.split(raw)]
+    return [part for part in parts if part]
 
 
 def _register(mapping: dict[str, int | None], key: str, value: int) -> None:
@@ -182,6 +197,18 @@ async def _get_directory_cache(db: AsyncSession) -> _DirectoryCache:
         return cache
 
 
+async def get_directory_cache(db: AsyncSession) -> _DirectoryCache:
+    """Публичный доступ к TTL-кэшу справочников (seed-скрипты, диагностика, тесты)."""
+    return await _get_directory_cache(db)
+
+
+def reset_directory_cache() -> None:
+    """Сбрасывает TTL-кэш справочников (после массовых вставок/тестов)."""
+    global _CACHE, _CACHE_BUILT_AT
+    _CACHE = None
+    _CACHE_BUILT_AT = 0.0
+
+
 async def _primary_key_exists(db: AsyncSession, table: str, pk: int) -> bool:
     """Проверка существования id, которого ещё нет в кэше (свежая запись)."""
     if table not in _PK_TABLES:  # защита от подстановки имени таблицы
@@ -190,23 +217,96 @@ async def _primary_key_exists(db: AsyncSession, table: str, pk: int) -> bool:
     return row is not None
 
 
-def _match_teacher(cache: _DirectoryCache, value: str) -> int | None:
-    """Однозначный матч преподавателя по ФИО/фамилии/прозвищу (иначе None)."""
+def _match_teacher(
+    cache: _DirectoryCache, value: str, *, allow_first: bool | None = None
+) -> int | None:
+    """Однозначный матч преподавателя по ФИО/фамилии/прозвищу (иначе None).
+
+    Строка авторов разбивается по запятым/точкам с запятой/«и»: реальные пособия
+    МАИ подписаны «Петербург А.И., Тычинский Ю.Д.». Раньше вся строка уходила в
+    нормализацию целиком, ни один автор не находился и `teacher_id` оставался NULL.
+
+    `allow_first` (по умолчанию `settings.auto_link_first_author`) разрешает
+    привязать первого распознанного автора, когда авторов несколько — иначе у
+    многоваторных методичек вкладки материалов в карточке преподавателя пусты.
+    """
+    if allow_first is None:
+        allow_first = settings.auto_link_first_author
+
+    found: list[int] = []
+    for author in split_authors(value):
+        teacher_id = _match_single_author(cache, author)
+        if teacher_id is not None and teacher_id not in found:
+            found.append(teacher_id)
+
+    if len(found) == 1:
+        return found[0]
+    if allow_first and found:
+        return found[0]
+    return None
+
+
+def _match_single_author(cache: _DirectoryCache, value: str) -> int | None:
+    """Матч одного автора: полная строка → первое слово → падежные основы.
+
+    Матч по одной фамилии проверяется на совместимость инициалов: «Одинцова Г.А.»
+    не должна привязываться к «Одинцова Екатерина Игоревна» (разные люди).
+    """
     key = normalize_lookup_key(value)
     if not key:
         return None
     candidate = cache.teachers_by_key.get(key)
     if candidate:
         return candidate
+
+    initials = _author_initials(value)
     first = key.split(" ", 1)[0]
     candidate = cache.teachers_by_key.get(first)
-    if candidate:
+    if candidate and _initials_compatible(initials, cache.teacher_names.get(candidate, "")):
         return candidate
     for stem in surname_stems(first):
         candidate = cache.teachers_by_key.get(stem)
-        if candidate:
+        if candidate and _initials_compatible(initials, cache.teacher_names.get(candidate, "")):
             return candidate
     return None
+
+
+def _author_initials(value: str) -> str:
+    """«Одинцова Г.А.» → «га»; «Анисимов» → '' (инициалов в строке нет)."""
+    tokens = [token for token in re.split(r"[\s.]+", str(value or "").strip()) if token]
+    if len(tokens) < 2:
+        return ""
+    tail = re.sub(r"[^а-яa-z]", "", "".join(tokens[1:]).lower())
+    return tail[:2]
+
+
+def _teacher_initials(full_name: str) -> str:
+    """«Одинцова Екатерина Игоревна» → «еи»."""
+    tokens = [token for token in re.split(r"\s+", str(full_name or "").strip()) if token]
+    if len(tokens) < 2:
+        return ""
+    return "".join(token[0].lower() for token in tokens[1:])[:2]
+
+
+def _initials_compatible(author_initials: str, teacher_full_name: str) -> bool:
+    """Не противоречат ли инициалы автора инициалам найденного преподавателя.
+
+    Сравниваем только первую букву (имя): отчество в подписях часто сокращено
+    иначе. Если в справочнике только фамилия — проверить нечем, пропускаем.
+    """
+    if not author_initials:
+        return True
+    teacher_initials = _teacher_initials(teacher_full_name)
+    if not teacher_initials:
+        return True
+    return teacher_initials[0] == author_initials[0]
+
+
+def match_teacher_id(
+    cache: _DirectoryCache, value: str, *, allow_first: bool | None = None
+) -> int | None:
+    """Публичная обёртка над `_match_teacher` (seed-скрипты, диагностика, тесты)."""
+    return _match_teacher(cache, value, allow_first=allow_first)
 
 
 async def resolve_material_links(
@@ -302,6 +402,18 @@ async def create_material_record(
         teacher=teacher,
     )
 
+    payload = list(files or [])
+    kinds = [
+        extractors.detect_kind(filename, content_type, data)
+        for filename, data, content_type in payload
+    ]
+    # Статус выставляем по факту: есть что индексировать (PDF/DOCX/TXT/DOC) или нет.
+    to_index = [kind in extractors.INDEXABLE_KINDS for kind in kinds]
+    status = "processing" if any(to_index) else "ready"
+    note = None
+    if kinds and not any(to_index):
+        note = extractors.UNSUPPORTED_NOTE
+
     material = Material(
         title=title,
         description=description,
@@ -313,7 +425,8 @@ async def create_material_record(
         type=type_,
         tags=tags or [],
         uploader_hash=uploader_hash,
-        status="processing",
+        status=status,
+        error_message=note,
         institute_id=links.institute_id,
         subject_id=links.subject_id,
         teacher_id=links.teacher_id,
@@ -323,7 +436,8 @@ async def create_material_record(
 
     saved = 0
     skipped = 0
-    for filename, data, content_type in files or []:
+    queued = 0
+    for (filename, data, content_type), indexable in zip(payload, to_index):
         sha256, md5 = compute_hashes(data)
         existing = await find_duplicate_file(db, sha256, md5)
         if existing:
@@ -345,10 +459,16 @@ async def create_material_record(
         )
         saved += 1
 
-        if content_type == "application/pdf" or filename.lower().endswith(".pdf"):
-            from ..worker import process_pdf_file
+        if indexable:
+            from ..worker import process_document
 
-            process_pdf_file.delay(material.id, key)
+            process_document.delay(material.id, key)
+            queued += 1
+
+    # Все файлы оказались дубликатами — индексировать нечего, «processing» врал бы.
+    if queued == 0 and material.status == "processing":
+        material.status = "ready"
+        material.error_message = None
 
     await db.execute(
         text(

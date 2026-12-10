@@ -1,30 +1,83 @@
+"""FastAPI-приложение «Student Hub»: роутеры, CORS, health-check.
+
+CORS-источники вынесены в `CORS_ORIGINS` (через запятую, безопасный дефолт —
+`http://localhost:5173`), а `expose_headers` нужны фронтенду, чтобы читать
+`Content-Disposition` (имя файла при скачивании) и `X-Total-Count` (пагинация).
+"""
+import asyncio
+
+import redis.asyncio as redis
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from .routers import materials, search, votes, auth, threads  # <-- Добавили threads
-from .routers import directory, teachers, scraper_admin, ingest
-from .routers import tree
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from . import storage
+from .config import settings
+from .db import engine
+from .routers import auth, directory, ingest, materials, scraper_admin, search, teachers, threads, tree, votes
 
 app = FastAPI(title="Student Hub API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=settings.cors_origin_list,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "X-Total-Count"],
 )
 
 app.include_router(materials.router)
 app.include_router(search.router)
 app.include_router(votes.router)
 app.include_router(auth.router)
-app.include_router(threads.router) # <-- Подключили
-app.include_router(directory.router)   # справочники МАИ
-app.include_router(teachers.router)    # досье преподавателей
+app.include_router(threads.router)  # форум
+app.include_router(directory.router)  # справочники МАИ
+app.include_router(teachers.router)  # досье преподавателей
 app.include_router(scraper_admin.router)  # управление парсером и модерация
-app.include_router(ingest.router)      # внутренний приём файлов от scraper
-app.include_router(tree.router)        # дерево знаний: институт → предмет → преподаватель
+app.include_router(ingest.router)  # внутренний приём файлов от scraper
+app.include_router(tree.router)  # дерево знаний: институт → предмет → преподаватель
+
 
 @app.get("/health")
 async def health():
+    """Liveness: процесс жив. БД/сеть не трогаем, чтобы мониторинг не мигал."""
     return {"ok": True}
+
+
+@app.get("/health/ready")
+async def health_ready():
+    """Readiness: БД + Redis + MinIO. 503, если хотя бы одна зависимость недоступна."""
+    checks: dict[str, str] = {}
+
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        checks["db"] = "ok"
+    except Exception as exc:  # noqa: BLE001 — диагностика, а не падение
+        checks["db"] = f"error: {type(exc).__name__}"
+
+    try:
+        client = redis.from_url(settings.redis_url, decode_responses=True)
+        try:
+            await client.ping()
+            checks["redis"] = "ok"
+        finally:
+            await client.aclose()
+    except Exception as exc:  # noqa: BLE001
+        checks["redis"] = f"error: {type(exc).__name__}"
+
+    try:
+        # MinIO-клиент синхронный — уводим в поток, чтобы не блокировать event loop.
+        exists = await asyncio.to_thread(
+            storage.client().bucket_exists, settings.minio_bucket
+        )
+        checks["minio"] = "ok" if exists else "error: bucket missing"
+    except Exception as exc:  # noqa: BLE001
+        checks["minio"] = f"error: {type(exc).__name__}"
+
+    ready = all(value == "ok" for value in checks.values())
+    return JSONResponse(
+        status_code=200 if ready else 503, content={"ok": ready, "checks": checks}
+    )

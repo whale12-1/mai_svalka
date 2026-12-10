@@ -12,6 +12,7 @@ from ..models import Material
 from ..config import settings # <-- ДЛЯ REDIS_URL
 from ..ai_service import get_embedding, ask_gigachat, extract_search_keywords, reranker_model
 from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
+from ..services.material_types import normalize_material_type
 from ..services.teacher_context import (
     build_teacher_context,
     detect_teachers,
@@ -26,22 +27,48 @@ router = APIRouter(prefix="/search", tags=["search"])
 # Инициализируем клиент Redis (он будет переиспользоваться)
 redis_client = redis.from_url(settings.redis_url, decode_responses=True)
 
+
+async def materials_version(db: AsyncSession) -> str:
+    """Лёгкая версия готовых материалов для инвалидации кэша `/search/ai`.
+
+    `count(*)` + `max(updated_at)` по `status='ready'`: после индексации нового
+    PDF/DOCX (или переиндексации) версия меняется, и старый ответ из Redis
+    (TTL 24 ч) больше не отдаётся — новый материал виден ИИ-поиску сразу.
+    """
+    row = (
+        await db.execute(
+            text(
+                "SELECT count(*) AS cnt, "
+                "coalesce(max(updated_at), 'epoch'::timestamptz) AS ts "
+                "FROM materials WHERE status = 'ready'"
+            )
+        )
+    ).one()
+    return f"{row.cnt}:{int(row.ts.timestamp())}"
+
 @router.get("", response_model=SearchResponse)
 async def search(
-    q: str = Query("", description="query string"),
+    q: str = Query("", max_length=1000, description="query string"),
     discipline: str | None = None,
     type: str | None = None,
-    course: int | None = None,
+    course: int | None = Query(default=None, ge=1, le=6),
     institute: str | None = None,
-    semester: int | None = None,
+    semester: int | None = Query(default=None, ge=1, le=12),
     teacher: str | None = None,
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
-    # ... (код функции search остается без изменений, как в твоем файле) ...
     offset = (page - 1) * page_size
     stmt = select(Material)
+
+    # Тип нормализуем: «ДЗ»/«лаба»/«Лекция» → homework/lab/lecture; мусор → 400.
+    normalized_type = None
+    if type:
+        normalized_type = normalize_material_type(type)
+        if normalized_type is None:
+            raise HTTPException(400, f"Unknown material type: {type}")
+
 
     if q.strip():
         clean_q = re.sub(r'[^\w\s]', '', q, flags=re.UNICODE)
@@ -72,8 +99,8 @@ async def search(
         cond = Material.semester == semester
         filter_conditions.append(cond)
         score_expr += case((cond, 1), else_=0)
-    if type:
-        cond = Material.type == type
+    if normalized_type:
+        cond = Material.type == normalized_type
         filter_conditions.append(cond)
         score_expr += case((cond, 1), else_=0)
 
@@ -101,8 +128,11 @@ async def search(
         m = row[0]
         items.append(
             MaterialListOut(
-                id=m.id, title=m.title, discipline=m.discipline, type=m.type,
-                tags=m.tags or [], score=m.score, created_at=m.created_at,
+                id=m.id, title=m.title, teacher=m.teacher or "",
+                discipline=m.discipline, institute=m.institute or "",
+                type=m.type, tags=m.tags or [], score=m.score,
+                course=m.course, downloads=m.downloads or 0,
+                status=m.status or "ready", created_at=m.created_at,
             )
         )
     
@@ -137,6 +167,9 @@ async def ai_search(
 
     # 0. Досье преподавателей и статьи (данные только из БД).
     # Явный teacher_id приоритетнее текстового автодетекта: досье грузится по PK.
+    # Версия библиотеки считается ВСЕГДА: от неё зависит ключ кэша `/search/ai`
+    # (после индексации нового материала старый ответ больше не отдаётся).
+    library_ver = await materials_version(db)
     teachers_ctx: list[dict] = []
     articles: list[dict] = []
     dossier_ver = ""
@@ -157,6 +190,9 @@ async def ai_search(
     cache_key = (
         f"ai_answer:{hashlib.md5(q.lower().encode()).hexdigest()}:{requested.key()}"
     )
+    # Библиотека (готовые материалы) и досье — обе версии в ключе: индексация
+    # нового PDF или правка досье сразу инвалидируют ответ, а не через 24 часа.
+    cache_key += f":lib{library_ver}"
     if dossier_ver:
         cache_key += f":d{dossier_ver}"
 
@@ -260,12 +296,13 @@ async def ai_search(
         "applied_context": applied_context,
         "requested_context": requested_context,
         "context_fallback": context_fallback,
+        # Служебный блок с сырыми чанками — только для отладки (AI_DEBUG_CONTEXT).
         "debug_context": [
             {
                 "rerank_score": round(float(score), 4), 
                 "text": r.content[:300]
             } for r, score in reranked_rows[:3]
-        ]
+        ] if settings.ai_debug_context else []
     }
 
     # 6. СОХРАНЯЕМ В КЭШ НА 24 ЧАСА (86400 секунд)

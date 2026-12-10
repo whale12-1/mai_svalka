@@ -27,16 +27,34 @@ class MaterialOut(BaseModel):
     institute_id: int | None = None
     subject_id: int | None = None
     teacher_id: int | None = None
+    # Статус индексации: ready|processing|failed + честная причина/пометка.
+    status: str = "ready"
+    error_message: str | None = None
+    updated_at: datetime | None = None
     files: list[MaterialFileOut] = []
 
 class MaterialListOut(BaseModel):
     id: int
     title: str
+    teacher: str = ""
     discipline: str
     type: str
     tags: list[str]
     score: int
     created_at: datetime
+    # Поля для карточек ленты/каталога (Фаза 4 UI).
+    institute: str = ""
+    course: int | None = None
+    downloads: int = 0
+    status: str = "ready"
+
+class MaterialPageOut(BaseModel):
+    """Пагинированный каталог материалов (`GET /materials`)."""
+
+    items: list[MaterialListOut] = []
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
 
 class VoteIn(BaseModel):
     value: int = Field(ge=-1, le=1)
