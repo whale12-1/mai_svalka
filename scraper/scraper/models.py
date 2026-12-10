@@ -49,6 +49,7 @@ teachers = Table(
     Column("academic_degree", String(200)),
     Column("official_url", String(600)),
     Column("subjects_json", JSONB),
+    Column("aliases", JSONB),
     Column("bio_raw", Text),
     Column("teaching_style", String(60)),
     Column("strictness_score", Numeric(3, 1)),
@@ -175,4 +176,21 @@ material_files = Table(
     Column("id", Integer, primary_key=True),
     Column("material_id", Integer),
     Column("file_hash", String(64)),
+)
+
+# Библиотека материалов: только колонки, нужные scraper (parity с реальной схемой БД).
+# institute_id/subject_id/teacher_id — nullable FK на дерево знаний (миграция b7d1f4c2a9e3).
+materials = Table(
+    "materials",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("title", String(300)),
+    Column("discipline", String(200)),
+    Column("institute", String(200)),
+    Column("teacher", String(200)),
+    # lecture|lab|test|exam|report|homework|coursework|other
+    Column("type", String(30)),
+    Column("institute_id", Integer),
+    Column("subject_id", Integer),
+    Column("teacher_id", Integer),
 )

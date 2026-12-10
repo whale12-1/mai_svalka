@@ -46,7 +46,44 @@
 4. FTS по `knowledge_articles`;
 5. RAG по `document_chunks` (вектор + FTS + реранкер) → LLM (DeepSeek, резерв GigaChat)
    с блоком досье в системном промпте;
-6. кэш Redis `ai_answer:<md5(q)>:d<версия досье>`.
+6. кэш Redis `ai_answer:<md5(q)>:i<inst>:s<subj>:t<teach>:mt<type>:d<версия досье>`
+   (`x` для незаданных фильтров — ответы для разных веток дерева не перемешиваются).
+
+**Явные фильтры контекста (Фаза 2).** `GET /search/ai` принимает
+`institute_id`, `subject_id`, `teacher_id`, `material_type` (алиасы вроде `дз`
+нормализуются в `homework`). Если передан `teacher_id`, досье грузится напрямую
+по PK (приоритет над текстовым автодетектом). Поиск чанков идёт по
+`services/chunk_filters.py`:
+
+1. CTE `scope` = `SELECT id FROM materials WHERE <фильтры>` (составные индексы);
+2. в обе ветки RRF (`vector_matches`, `text_matches`) добавлено
+   `c.material_id IN (SELECT id FROM scope)`;
+3. если ветка пуста — детерминированная лестница расширения
+   `full → without_type → without_institute → teacher_only → subject_only → global`
+   (одинаковые уровни дедуплицируются), чтобы студент не получил пустой ответ;
+4. в ответе аддитивно возвращаются `applied_context` (что реально применилось),
+   `requested_context` (что просили) и `context_fallback` (имя ступени).
+
+### 2.5 Дерево знаний «Институт → Предмет → Преподаватель → Категории»
+
+Роутер `backend/app/routers/tree.py` (все счётчики — SQL-агрегаты, N+1 нет):
+
+| Эндпоинт | Что отдаёт |
+|---|---|
+| `GET /tree/institutes` | 12 институтов + `departments_count/subjects_count/teachers_count/materials_count` (CTE c `GROUP BY`) |
+| `GET /tree/institutes/{id}/subjects?q=` | предметы института (кафедры ∪ `materials.institute_id`) + счётчики |
+| `GET /tree/subjects/{id}/teachers?institute_id=` | преподаватели предмета: материалы ∪ `teachers.subjects_json` ∪ кафедра предмета |
+| `GET /tree/teachers/{id}/card?subject_id=` | досье + последние 20 отзывов отдельным запросом + `tabs` **только непустых** категорий (один `GROUP BY type`) |
+| `GET /tree/teachers/{id}/materials?subject_id=&type=&page=&page_size=` | пагинация вкладки (`count(*) OVER()`), `type` нормализуется, неизвестный → 400 |
+
+Несуществующие `institute_id/subject_id/teacher_id` → 404.
+
+Привязка материала к дереву (`materials_service.resolve_material_links`): по явным
+ID или по текстовым полям (`institute` в т.ч. «Институт №8», `discipline` по
+канону/алиасу, `teacher` по фамилии/ФИО/прозвищу). Справочники кэшируются в
+процессе (TTL 60 c, `asyncio.Lock`, атомарная подмена ссылки); неоднозначный матч
+(однофамильцы) → FK остаётся `NULL`.
+
 
 Если `document_chunks` пуст, но найдены досье преподавателей или статьи, ответ всё равно
 генерируется по ним (`search.py`: заглушка только когда пусты **все три** источника).
@@ -74,12 +111,26 @@
 Изменение существующей: `material_files.file_hash VARCHAR(32) → VARCHAR(64)` (SHA-256).
 Миграция: `backend/alembic/versions/3e56f369acad_scraper_knowledge_base.py`.
 
+Фаза 2 (миграция `b7d1f4c2a9e3_materials_tree_links_and_teacher_aliases.py`):
+* `materials.institute_id/subject_id/teacher_id` — nullable FK `ON DELETE SET NULL`
+  (старые строки живут только с текстовыми полями);
+* `teachers.aliases JSONB NOT NULL DEFAULT '[]'` — студенческие прозвища («чеча»);
+* допустимые `materials.type`: `lecture|lab|test|exam|report|homework|coursework|other`
+  (CHECK не вводим ради обратной совместимости — набор зафиксирован комментарием колонки).
+
 Ключевые индексы:
 * `ix_teachers_surname` (btree) — точный поиск фамилии;
 * `ix_teachers_normalized_pattern` (varchar_pattern_ops) — prefix LIKE без Seq Scan;
 * `uq_teachers_norm_dept` / `uq_teachers_norm_nodept` — уникальность ФИО+кафедра;
 * `uq_queue_sha` (partial unique по `file_sha256`) — идемпотентность очереди;
-* `ix_articles_tsv` (GIN) — FTS статей.
+* `ix_articles_tsv` (GIN) — FTS статей;
+* **дерево знаний** (Фаза 2, составные B-Tree — проверены `EXPLAIN` c `enable_seqscan = off`,
+  планировщик даёт `Index Only Scan`):
+  * `ix_materials_teacher_subject_type (teacher_id, subject_id, type)` — вкладки карточки
+    (`GROUP BY type WHERE teacher_id = ?`) и список материалов вкладки;
+  * `ix_materials_subject_teacher (subject_id, teacher_id)` — преподаватели предмета;
+  * `ix_materials_institute_subject (institute_id, subject_id)` — предметы института.
+
 
 ## 4. Кэш HuggingFace — критично
 

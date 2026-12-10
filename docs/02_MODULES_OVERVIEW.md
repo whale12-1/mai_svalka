@@ -11,15 +11,20 @@
 | `worker.py` | Celery-задачи OCR/чанкинга/эмбеддингов |
 | `storage.py` | MinIO |
 | `auth.py` / `deps.py` | анонимный cookie-пользователь; `X-Ingest-Token`, `X-Admin-Token` |
-| `services/materials_service.py` | единая точка создания материала (MinIO+БД+Celery) |
-| `services/teacher_context.py` | падежный in-memory индекс фамилий, досье в промпт, статьи |
-| `routers/materials.py` | пользовательская загрузка/скачивание/репроцессинг |
-| `routers/search.py` | поиск, `/search/ai` (RAG + досье) |
+| `services/materials_service.py` | единая точка создания материала (MinIO+БД+Celery) + `resolve_material_links` (привязка к дереву, TTL-кэш справочников) |
+| `services/teacher_context.py` | O(1)-индекс фамилий и прозвищ (`teachers.aliases` + падежи), досье в промпт, статьи |
+| `services/material_types.py` | справочник `materials.type` (включая `homework`/`coursework`) + русские ярлыки вкладок |
+| `services/chunk_filters.py` | явные фильтры контекста `/search/ai`: `SearchFilters`, лестница фолбэка, SQL с CTE `scope` (без torch) |
+| `routers/materials.py` | пользовательская загрузка/скачивание/репроцессинг, `PATCH` с пересчётом привязки |
+| `routers/search.py` | поиск, `/search/ai` (RAG + досье + фильтры дерева) |
 | `routers/directory.py` | `/directory/institutes|departments|subjects` |
-| `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` |
+| `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` (в т.ч. `aliases`) |
+| `routers/tree.py` | **новый**: `/tree/institutes`, `/tree/institutes/{id}/subjects`, `/tree/subjects/{id}/teachers`, `/tree/teachers/{id}/card`, `/tree/teachers/{id}/materials` |
 | `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation`, `/scraper/health` |
 | `routers/ingest.py` | `POST /internal/ingest/material` (только docker-сеть) |
 | `seeds/mai_directory.py` | идемпотентный сид институтов/кафедр/предметов |
+| `seeds/backfill_material_links.py` | **новый**: идемпотентный backfill `materials.{institute_id,subject_id,teacher_id}` по текстовым полям |
+
 | `routers/threads.py`, `votes.py`, `auth.py` | форум, голосования, пользователь |
 
 ## scraper (`scraper/scraper`)
@@ -45,9 +50,10 @@
 | `adapters/teacher_reviews.py` | config-driven CSS-адаптер отзывов |
 | `ai/client.py` | GigaChat JSON-клиент: retry, таймаут, ремонт JSON, stub |
 | `ai/prompts.py` | промпты и стаб-ответы |
-| `ai/schemas.py` | Pydantic-валидация ответов LLM |
+| `ai/schemas.py` | Pydantic-валидация ответов LLM; маппинг типов в `materials.type` (`дз→homework`, `курсовая→coursework`); нормализация `nicknames`/`aliases` |
 | `ai/classifier.py` | классификация материалов + матчинг предметов |
-| `ai/profiler.py` | досье преподавателя |
+| `ai/profiler.py` | досье преподавателя + извлечение прозвищ |
+
 | `teachers/normalize.py` | ФИО → фамилия/инициалы |
 | `teachers/resolver.py` | Entity Resolution (склейка дублей) |
 | `teachers/stats.py` | `review_hash`, средние оценки |
@@ -60,7 +66,10 @@
 React 18 + Vite + Tailwind. Страницы: `SearchPage` (библиотека), `MaterialPage`,
 `UploadPage`, `ForumPage`, `CreateThreadPage`, `ThreadPage`.
 Прокси `/api/*` → `http://backend:8000/*` (префикс `/api` срезается).
-UI «Преподаватели» пока отсутствует — данные доступны через API/Swagger.
+`UploadPage`: типы материалов включают `homework` («ДЗ») и `coursework` («Курсовая»).
+UI «Преподаватели»/«Дерево знаний» пока отсутствует — данные доступны через API/Swagger
+(`/tree/*`).
+
 
 ## bot (`backend/app/bot.py`)
 aiogram 3: поиск/фильтры/загрузка файлов через HTTP API backend.

@@ -13,6 +13,7 @@ from ..services.materials_service import (
     compute_hashes,
     create_material_record,
     find_duplicate_file,
+    resolve_material_links,
 )
 from fastapi.responses import StreamingResponse
 from urllib.parse import quote
@@ -30,6 +31,10 @@ class MaterialUpdate(BaseModel):
     semester: int | None = None
     teacher: str | None = None
     type: str | None = None
+    # Явная привязка к дереву знаний (альтернатива текстовым полям).
+    institute_id: int | None = None
+    subject_id: int | None = None
+    teacher_id: int | None = None
 
 @router.post("", response_model=MaterialOut, status_code=201)
 async def create_material(
@@ -43,6 +48,9 @@ async def create_material(
     type: str = Form("other"),
     tags: str = Form(""), 
     files: list[UploadFile] = File(default=[]), 
+    institute_id: int | None = Form(None),
+    subject_id: int | None = Form(None),
+    teacher_id: int | None = Form(None),
     db: AsyncSession = Depends(get_db),
     user: AnonymousUser = Depends(current_user),
 ):
@@ -71,6 +79,9 @@ async def create_material(
         tags=tag_list,
         uploader_hash=user.token_hash,
         files=payload,
+        institute_id=institute_id,
+        subject_id=subject_id,
+        teacher_id=teacher_id,
     )
 
     result = await db.execute(
@@ -93,7 +104,26 @@ async def update_material(
     update_data = data.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         setattr(m, key, value)
-        
+
+    # Если менялись поля дерева — пересчитываем привязку (ID ↔ канонический текст).
+    tree_fields = {"institute", "discipline", "teacher", "institute_id", "subject_id", "teacher_id"}
+    if tree_fields & set(update_data):
+        links = await resolve_material_links(
+            db,
+            institute_id=m.institute_id,
+            subject_id=m.subject_id,
+            teacher_id=m.teacher_id,
+            institute=m.institute or "",
+            discipline=m.discipline or "",
+            teacher=m.teacher or "",
+        )
+        m.institute_id, m.subject_id, m.teacher_id = (
+            links.institute_id,
+            links.subject_id,
+            links.teacher_id,
+        )
+        m.institute, m.discipline, m.teacher = links.institute, links.discipline, links.teacher
+
     # Обновляем FTS-индекс после изменения
     await db.execute(text("""
         UPDATE materials 
@@ -131,6 +161,7 @@ def _to_out(m: Material) -> MaterialOut:
         course=m.course, semester=m.semester, teacher=m.teacher,
         type=m.type, tags=m.tags, score=m.score, views=m.views,
         downloads=m.downloads, created_at=m.created_at,
+        institute_id=m.institute_id, subject_id=m.subject_id, teacher_id=m.teacher_id,
         files=[
             MaterialFileOut(
                 id=f.id, filename=f.filename, size=f.size,

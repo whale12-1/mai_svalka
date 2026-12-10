@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -297,6 +298,13 @@ def department_ids_by_code() -> dict[str, int]:
     return {row[0]: row[1] for row in rows}
 
 
+def institute_ids_by_number() -> dict[int, int]:
+    """number (1..12) → id, для явной привязки материалов к институту."""
+    with session() as db:
+        rows = db.execute(text("SELECT number, id FROM institutes")).all()
+    return {int(row[0]): int(row[1]) for row in rows}
+
+
 def list_subjects() -> list[dict[str, Any]]:
     with session() as db:
         rows = db.execute(
@@ -448,10 +456,31 @@ def teachers_needing_profile(min_reviews: int, limit: int = 2) -> list[int]:
 
 
 def save_profile(teacher_id: int, fields: dict[str, Any], reviews_hash: str) -> None:
+    """Сохраняет досье; прозвища мёржатся с `aliases` (ручные правки не затираются)."""
     values = dict(fields)
+    nicknames = values.pop("nicknames", None)
     values.update(reviews_hash=reviews_hash, profile_updated_at=_now(), updated_at=_now())
     with session() as db:
         db.execute(teachers.update().where(teachers.c.id == teacher_id).values(**values))
+        if nicknames:
+            # union с существующими алиасами + явный updated_at (сброс кэшей /search/ai).
+            db.execute(
+                text(
+                    """
+                    UPDATE teachers
+                    SET aliases = (
+                            SELECT COALESCE(jsonb_agg(DISTINCT value), '[]'::jsonb)
+                            FROM jsonb_array_elements_text(
+                                aliases || CAST(:new_aliases AS jsonb)
+                            ) AS value
+                        ),
+                        updated_at = now()
+                    WHERE id = :tid
+                    """
+                ),
+                {"tid": teacher_id, "new_aliases": json.dumps(list(nicknames), ensure_ascii=False)},
+            )
+
 
 
 # --- Диагностика ---

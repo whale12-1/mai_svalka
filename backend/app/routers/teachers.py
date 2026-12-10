@@ -1,6 +1,6 @@
 """Досье преподавателей: поиск, карточка, ручная правка профиля."""
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import Text, cast, func, or_, select
+from sqlalchemy import Text, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -8,6 +8,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import Material
 from ..models_knowledge import Department, Institute, Teacher
+from ..services.teacher_context import normalize_aliases
 from ..schemas_knowledge import (
     TeacherBriefOut,
     TeacherDetailOut,
@@ -24,6 +25,7 @@ def _brief(t: Teacher, dep: Department | None) -> TeacherBriefOut:
         id=t.id,
         full_name=t.full_name,
         surname=t.surname,
+        aliases=list(t.aliases or []),
         department_id=t.department_id,
         department_code=dep.code if dep else None,
         academic_degree=t.academic_degree,
@@ -94,6 +96,7 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
             select(Material.id, Material.title, Material.type, Material.discipline)
             .where(
                 or_(
+                    Material.teacher_id == teacher.id,
                     Material.teacher.ilike(f"%{teacher.surname}%"),
                     Material.teacher.ilike(f"%{teacher.full_name}%"),
                 )
@@ -137,8 +140,16 @@ async def update_teacher(teacher_id: int, data: TeacherUpdateIn, db: AsyncSessio
     if not teacher:
         raise HTTPException(404, "Teacher not found")
 
-    for field, value in data.model_dump(exclude_unset=True).items():
+    payload = data.model_dump(exclude_unset=True)
+    if "aliases" in payload:
+        # Та же нормализация, что в ИИ-профилировщике: lower, ё→е, стоп-слова, dedupe.
+        payload["aliases"] = normalize_aliases(payload["aliases"])
+
+    for field, value in payload.items():
         setattr(teacher, field, value)
+
+    # Явный updated_at: от него зависят in-memory индекс и ключ кэша /search/ai.
+    await db.execute(update(Teacher).where(Teacher.id == teacher_id).values(updated_at=func.now()))
 
     await db.commit()
     return await get_teacher(teacher_id, db)

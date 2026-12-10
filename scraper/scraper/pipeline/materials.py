@@ -29,6 +29,9 @@ def ingest_file(
     db_type: str,
     source_url: str,
     sha256: str,
+    institute_id: int | None = None,
+    subject_id: int | None = None,
+    teacher_id: int | None = None,
 ) -> dict[str, Any] | None:
     data = {
         "title": title[:300],
@@ -42,6 +45,13 @@ def ingest_file(
     }
     if course:
         data["course"] = str(course)
+    # Явные ID дерева знаний (если scraper смог однозначно их определить).
+    if institute_id:
+        data["institute_id"] = str(institute_id)
+    if subject_id:
+        data["subject_id"] = str(subject_id)
+    if teacher_id:
+        data["teacher_id"] = str(teacher_id)
 
     fileobj.seek(0)
     files = {"file": (filename, fileobj, mime or "application/octet-stream")}

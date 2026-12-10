@@ -91,4 +91,6 @@ def build_profile(
         "requirements_summary": summary[:1200] or None,
         "exam_tips": tips[:1200] or None,
         "ai_assistant_instructions": formatted[:2000],
+        # Прозвища мёржатся с существующими `teachers.aliases` (repository.save_profile).
+        "nicknames": list(parsed.nicknames),
     }

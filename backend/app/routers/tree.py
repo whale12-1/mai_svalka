@@ -1,0 +1,414 @@
+"""API дерева знаний: Институт → Предмет → Преподаватель → Категории материалов.
+
+Все счётчики считаются SQL-агрегатами (`GROUP BY`/CTE) — один запрос на эндпоинт,
+никаких запросов в цикле (N+1). В карточке преподавателя вкладки строятся одним
+`GROUP BY type`, поэтому пустые категории физически не попадают в ответ.
+"""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..db import get_db
+from ..models_knowledge import Department, Institute, Subject, Teacher
+from ..schemas_knowledge import (
+    InstituteNodeOut,
+    MaterialTabOut,
+    SubjectNodeOut,
+    TeacherCardOut,
+    TeacherMaterialOut,
+    TeacherMaterialsOut,
+    TeacherNodeOut,
+    TeacherReviewOut,
+)
+from ..services.material_types import MATERIAL_TYPE_LABELS, normalize_material_type, type_label
+
+router = APIRouter(prefix="/tree", tags=["tree"])
+
+REVIEWS_IN_CARD = 20
+_TAB_ORDER = {name: index for index, name in enumerate(MATERIAL_TYPE_LABELS)}
+
+
+# --- 1. Институты ------------------------------------------------------------
+
+_INSTITUTES_SQL = """
+WITH dep AS (
+    SELECT institute_id, count(*) AS cnt
+    FROM departments
+    WHERE institute_id IS NOT NULL
+    GROUP BY institute_id
+),
+subj AS (
+    SELECT d.institute_id, count(DISTINCT s.id) AS cnt
+    FROM subjects s
+    JOIN departments d ON d.id = s.department_id
+    WHERE d.institute_id IS NOT NULL
+    GROUP BY d.institute_id
+),
+teach AS (
+    SELECT d.institute_id, count(*) AS cnt
+    FROM teachers t
+    JOIN departments d ON d.id = t.department_id
+    WHERE d.institute_id IS NOT NULL
+    GROUP BY d.institute_id
+),
+mat AS (
+    SELECT institute_id, count(*) AS cnt
+    FROM materials
+    WHERE institute_id IS NOT NULL
+    GROUP BY institute_id
+)
+SELECT i.id, i.number, i.name, i.short_name,
+       COALESCE(dep.cnt, 0) AS departments_count,
+       COALESCE(subj.cnt, 0) AS subjects_count,
+       COALESCE(teach.cnt, 0) AS teachers_count,
+       COALESCE(mat.cnt, 0) AS materials_count
+FROM institutes i
+LEFT JOIN dep ON dep.institute_id = i.id
+LEFT JOIN subj ON subj.institute_id = i.id
+LEFT JOIN teach ON teach.institute_id = i.id
+LEFT JOIN mat ON mat.institute_id = i.id
+ORDER BY i.number
+"""
+
+
+@router.get("/institutes", response_model=list[InstituteNodeOut])
+async def list_institute_nodes(db: AsyncSession = Depends(get_db)):
+    """Все институты (1..12) со счётчиками кафедр/предметов/преподавателей/материалов."""
+    rows = (await db.execute(text(_INSTITUTES_SQL))).mappings().all()
+    return [InstituteNodeOut(**dict(row)) for row in rows]
+
+
+# --- 2. Предметы института ---------------------------------------------------
+
+_INSTITUTE_SUBJECTS_SQL = """
+WITH inst_subjects AS (
+    SELECT s.id
+    FROM subjects s
+    JOIN departments d ON d.id = s.department_id
+    WHERE d.institute_id = :institute_id
+    UNION
+    SELECT m.subject_id
+    FROM materials m
+    WHERE m.institute_id = :institute_id AND m.subject_id IS NOT NULL
+),
+mat AS (
+    SELECT subject_id,
+           count(*) AS cnt,
+           count(DISTINCT teacher_id) AS teachers_cnt
+    FROM materials
+    WHERE subject_id IS NOT NULL AND institute_id = :institute_id
+    GROUP BY subject_id
+)
+SELECT s.id, s.canonical_name, s.aliases, s.department_id,
+       COALESCE(mat.teachers_cnt, 0) AS teachers_count,
+       COALESCE(mat.cnt, 0) AS materials_count
+FROM subjects s
+JOIN inst_subjects t ON t.id = s.id
+LEFT JOIN mat ON mat.subject_id = s.id
+WHERE CAST(:pattern AS varchar) IS NULL
+   OR lower(s.canonical_name) LIKE CAST(:pattern AS varchar)
+   OR lower(CAST(s.aliases AS text)) LIKE CAST(:pattern AS varchar)
+ORDER BY s.canonical_name
+"""
+
+
+@router.get("/institutes/{institute_id}/subjects", response_model=list[SubjectNodeOut])
+async def list_institute_subjects(
+    institute_id: int,
+    q: str | None = Query(default=None, description="фильтр по названию/алиасам"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Предметы института (через кафедры института ИЛИ материалы с этим институтом)."""
+    exists = (
+        await db.execute(select(Institute.id).where(Institute.id == institute_id))
+    ).scalar_one_or_none()
+    if exists is None:
+        raise HTTPException(404, "Institute not found")
+
+    pattern = f"%{q.strip().lower()}%" if q and q.strip() else None
+    rows = (
+        await db.execute(
+            text(_INSTITUTE_SUBJECTS_SQL),
+            {"institute_id": institute_id, "pattern": pattern},
+        )
+    ).mappings().all()
+
+    result: list[SubjectNodeOut] = []
+    for row in rows:
+        data = dict(row)
+        data["aliases"] = list(data.get("aliases") or [])
+        result.append(SubjectNodeOut(**data))
+    return result
+
+
+# --- 3. Преподаватели предмета ----------------------------------------------
+
+_SUBJECT_TEACHERS_SQL = """
+WITH mat AS (
+    SELECT teacher_id, count(*) AS cnt
+    FROM materials
+    WHERE subject_id = :subject_id
+      AND teacher_id IS NOT NULL
+      AND (CAST(:institute_id AS integer) IS NULL
+           OR institute_id = CAST(:institute_id AS integer))
+    GROUP BY teacher_id
+),
+json_match AS (
+    SELECT t.id
+    FROM teachers t
+    WHERE t.subjects_json @> jsonb_build_array(CAST(:subject_name AS text))
+),
+same_dept AS (
+    SELECT t.id
+    FROM teachers t
+    JOIN subjects s ON s.id = :subject_id
+    WHERE s.department_id IS NOT NULL AND t.department_id = s.department_id
+),
+candidates AS (
+    SELECT teacher_id AS id FROM mat
+    UNION SELECT id FROM json_match
+    UNION SELECT id FROM same_dept
+)
+SELECT t.id, t.full_name, t.surname, t.aliases, t.department_id,
+       d.code AS department_code, t.teaching_style, t.strictness_score, t.reviews_count,
+       COALESCE(mat.cnt, 0) AS materials_count
+FROM teachers t
+JOIN candidates c ON c.id = t.id
+LEFT JOIN departments d ON d.id = t.department_id
+LEFT JOIN mat ON mat.teacher_id = t.id
+ORDER BY COALESCE(mat.cnt, 0) DESC, t.full_name
+LIMIT :lim
+"""
+
+
+@router.get("/subjects/{subject_id}/teachers", response_model=list[TeacherNodeOut])
+async def list_subject_teachers(
+    subject_id: int,
+    institute_id: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=200, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """Преподаватели предмета: по материалам, по `subjects_json` и по кафедре предмета."""
+    subject = (
+        await db.execute(select(Subject).where(Subject.id == subject_id))
+    ).scalar_one_or_none()
+    if subject is None:
+        raise HTTPException(404, "Subject not found")
+    if institute_id is not None:
+        institute = (
+            await db.execute(select(Institute.id).where(Institute.id == institute_id))
+        ).scalar_one_or_none()
+        if institute is None:
+            raise HTTPException(404, "Institute not found")
+
+    rows = (
+        await db.execute(
+            text(_SUBJECT_TEACHERS_SQL),
+            {
+                "subject_id": subject_id,
+                "subject_name": subject.canonical_name,
+                "institute_id": institute_id,
+                "lim": limit,
+            },
+        )
+    ).mappings().all()
+
+    result: list[TeacherNodeOut] = []
+    for row in rows:
+        data = dict(row)
+        data["aliases"] = list(data.get("aliases") or [])
+        if data.get("strictness_score") is not None:
+            data["strictness_score"] = float(data["strictness_score"])
+        result.append(TeacherNodeOut(**data))
+    return result
+
+
+# --- 4. Карточка преподавателя ----------------------------------------------
+
+_REVIEWS_SQL = """
+SELECT id, source_url, raw_text, rating, review_date, created_at
+FROM teacher_reviews
+WHERE teacher_id = :teacher_id
+ORDER BY review_date DESC NULLS LAST, id DESC
+LIMIT :lim
+"""
+
+# Один `GROUP BY type` → в `tabs` попадают только непустые категории.
+_TEACHER_TABS_SQL = """
+SELECT type, count(*) AS cnt
+FROM materials
+WHERE teacher_id = :teacher_id
+  AND (CAST(:subject_id AS integer) IS NULL OR subject_id = CAST(:subject_id AS integer))
+GROUP BY type
+"""
+
+
+async def _ensure_subject_exists(db: AsyncSession, subject_id: int) -> None:
+    exists = (
+        await db.execute(select(Subject.id).where(Subject.id == subject_id))
+    ).scalar_one_or_none()
+    if exists is None:
+        raise HTTPException(404, "Subject not found")
+
+
+async def _teacher_tabs(
+    db: AsyncSession, teacher_id: int, subject_id: int | None
+) -> list[MaterialTabOut]:
+    rows = (
+        await db.execute(
+            text(_TEACHER_TABS_SQL),
+            {"teacher_id": teacher_id, "subject_id": subject_id},
+        )
+    ).mappings().all()
+    tabs = [
+        MaterialTabOut(type=row["type"], label=type_label(row["type"]), count=int(row["cnt"]))
+        for row in rows
+        if int(row["cnt"]) > 0
+    ]
+    tabs.sort(key=lambda tab: (_TAB_ORDER.get(tab.type, 99), tab.type))
+    return tabs
+
+
+@router.get("/teachers/{teacher_id}/card", response_model=TeacherCardOut)
+async def get_teacher_card(
+    teacher_id: int,
+    subject_id: int | None = Query(default=None, ge=1),
+    db: AsyncSession = Depends(get_db),
+):
+    """Полное досье + динамический список только непустых вкладок материалов."""
+    if subject_id is not None:
+        await _ensure_subject_exists(db, subject_id)
+
+    row = (
+        await db.execute(
+            select(Teacher, Department, Institute)
+            .outerjoin(Department, Teacher.department_id == Department.id)
+            .outerjoin(Institute, Department.institute_id == Institute.id)
+            .where(Teacher.id == teacher_id)
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(404, "Teacher not found")
+    teacher, department, institute = row
+
+    review_rows = (
+        await db.execute(
+            text(_REVIEWS_SQL), {"teacher_id": teacher_id, "lim": REVIEWS_IN_CARD}
+        )
+    ).mappings().all()
+    tabs = await _teacher_tabs(db, teacher_id, subject_id)
+
+    return TeacherCardOut(
+        id=teacher.id,
+        full_name=teacher.full_name,
+        surname=teacher.surname,
+        aliases=list(teacher.aliases or []),
+        department_id=teacher.department_id,
+        department_code=department.code if department else None,
+        department_name=department.name if department else None,
+        institute_id=institute.id if institute else None,
+        institute_number=institute.number if institute else None,
+        academic_degree=teacher.academic_degree,
+        official_url=teacher.official_url,
+        teaching_style=teacher.teaching_style,
+        strictness_score=(
+            float(teacher.strictness_score) if teacher.strictness_score is not None else None
+        ),
+        requirements_summary=teacher.requirements_summary,
+        exam_tips=teacher.exam_tips,
+        ai_assistant_instructions=teacher.ai_assistant_instructions,
+        reviews_count=teacher.reviews_count or 0,
+        reviews=[
+            TeacherReviewOut(
+                id=r["id"],
+                source_url=r["source_url"],
+                raw_text=r["raw_text"],
+                rating=r["rating"],
+                review_date=r["review_date"],
+                created_at=r["created_at"],
+            )
+            for r in review_rows
+        ],
+        tabs=tabs,
+        materials_total=sum(tab.count for tab in tabs),
+        subject_id=subject_id,
+    )
+
+
+# --- 5. Материалы вкладки преподавателя -------------------------------------
+
+_TEACHER_MATERIALS_SQL = """
+SELECT id, title, type, discipline, course, semester, score, created_at,
+       count(*) OVER() AS total
+FROM materials
+WHERE teacher_id = :teacher_id
+  AND (CAST(:subject_id AS integer) IS NULL OR subject_id = CAST(:subject_id AS integer))
+  AND (CAST(:material_type AS varchar) IS NULL OR type = CAST(:material_type AS varchar))
+ORDER BY created_at DESC, id DESC
+LIMIT :limit OFFSET :offset
+"""
+
+
+@router.get("/teachers/{teacher_id}/materials", response_model=TeacherMaterialsOut)
+async def list_teacher_materials(
+    teacher_id: int,
+    subject_id: int | None = Query(default=None, ge=1),
+    material_type: str | None = Query(default=None, alias="type", description="тип материала"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+):
+    """Пагинированный список материалов вкладки (`count(*) OVER()` без второго запроса)."""
+    teacher_exists = (
+        await db.execute(select(Teacher.id).where(Teacher.id == teacher_id))
+    ).scalar_one_or_none()
+    if teacher_exists is None:
+        raise HTTPException(404, "Teacher not found")
+    if subject_id is not None:
+        await _ensure_subject_exists(db, subject_id)
+
+    normalized_type = None
+    if material_type:
+        normalized_type = normalize_material_type(material_type)
+        if normalized_type is None:
+            raise HTTPException(400, f"Unknown material type: {material_type}")
+
+    rows = (
+        await db.execute(
+            text(_TEACHER_MATERIALS_SQL),
+            {
+                "teacher_id": teacher_id,
+                "subject_id": subject_id,
+                "material_type": normalized_type,
+                "limit": page_size,
+                "offset": (page - 1) * page_size,
+            },
+        )
+    ).mappings().all()
+
+    items = [
+        TeacherMaterialOut(
+            id=row["id"],
+            title=row["title"],
+            type=row["type"],
+            type_label=type_label(row["type"]),
+            discipline=row["discipline"] or "",
+            course=row["course"],
+            semester=row["semester"],
+            score=row["score"] or 0,
+            created_at=row["created_at"],
+        )
+        for row in rows
+    ]
+    total = int(rows[0]["total"]) if rows else 0
+    tabs = await _teacher_tabs(db, teacher_id, subject_id)
+
+    return TeacherMaterialsOut(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        tabs=tabs,
+    )

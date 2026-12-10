@@ -23,6 +23,10 @@ class MaterialOut(BaseModel):
     views: int
     downloads: int
     created_at: datetime
+    # Привязка к дереву знаний (None у старых записей, загруженных только с текстом).
+    institute_id: int | None = None
+    subject_id: int | None = None
+    teacher_id: int | None = None
     files: list[MaterialFileOut] = []
 
 class MaterialListOut(BaseModel):

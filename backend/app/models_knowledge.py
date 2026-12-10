@@ -105,6 +105,9 @@ class Teacher(Base):
     academic_degree: Mapped[str | None] = mapped_column(String(200), nullable=True)
     official_url: Mapped[str | None] = mapped_column(String(600), nullable=True)
     subjects_json: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    # Студенческие прозвища в нижнем регистре («чеча»): источник — ИИ-профилировщик
+    # и ручная правка через PATCH /teachers/{id}. Используются O(1)-индексом /search/ai.
+    aliases: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     bio_raw: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     teaching_style: Mapped[str | None] = mapped_column(String(60), nullable=True)

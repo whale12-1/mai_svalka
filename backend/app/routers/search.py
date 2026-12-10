@@ -3,7 +3,7 @@ import json
 import asyncio
 import hashlib
 import redis.asyncio as redis  # <-- ДОБАВЛЕНО ДЛЯ КЭША
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, text, func, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_db
@@ -11,11 +11,13 @@ from ..schemas import SearchResponse, MaterialListOut
 from ..models import Material
 from ..config import settings # <-- ДЛЯ REDIS_URL
 from ..ai_service import get_embedding, ask_gigachat, extract_search_keywords, reranker_model
+from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
 from ..services.teacher_context import (
     build_teacher_context,
     detect_teachers,
     dossier_version,
     get_articles_for,
+    load_dossier_by_pk,
     load_dossiers,
 )
 
@@ -115,25 +117,49 @@ async def search(
 @router.get("/ai")
 async def ai_search(
     q: str = Query(..., description="Ваш вопрос"),
-    db: AsyncSession = Depends(get_db)
+    institute_id: int | None = Query(default=None, ge=1),
+    subject_id: int | None = Query(default=None, ge=1),
+    teacher_id: int | None = Query(default=None, ge=1),
+    material_type: str | None = Query(
+        default=None, description="lecture|lab|test|exam|report|homework|coursework|other"
+    ),
+    db: AsyncSession = Depends(get_db),
 ):
-    # 0. Досье преподавателей и статьи (данные только из БД)
+    # Явные теги контекста: ветка дерева, в которой ищем (фундамент «Решить своё ДЗ здесь»).
+    requested = build_search_filters(
+        institute_id=institute_id,
+        subject_id=subject_id,
+        teacher_id=teacher_id,
+        material_type=material_type,
+    )
+    if material_type and requested.material_type is None:
+        raise HTTPException(status_code=400, detail=f"Unknown material type: {material_type}")
+
+    # 0. Досье преподавателей и статьи (данные только из БД).
+    # Явный teacher_id приоритетнее текстового автодетекта: досье грузится по PK.
     teachers_ctx: list[dict] = []
     articles: list[dict] = []
     dossier_ver = ""
     if settings.ai_teacher_context:
         try:
             dossier_ver = await dossier_version(db)
-            briefs = await detect_teachers(db, q)
-            teachers_ctx = await load_dossiers(db, briefs)
+            if requested.teacher_id is not None:
+                dossier = await load_dossier_by_pk(db, requested.teacher_id)
+                teachers_ctx = [dossier] if dossier else []
+            else:
+                briefs = await detect_teachers(db, q)
+                teachers_ctx = await load_dossiers(db, briefs)
             articles = await get_articles_for(db, q)
         except Exception as e:
             print(f"[search/ai] контекст знаний недоступен: {e}")
 
-    # 1. ПРОВЕРКА КЭША REDIS (ключ включает версию досье → инвалидация без SCAN)
-    cache_key = f"ai_answer:{hashlib.md5(q.lower().encode()).hexdigest()}"
+    # 1. ПРОВЕРКА КЭША REDIS (ключ включает фильтры дерева и версию досье)
+    cache_key = (
+        f"ai_answer:{hashlib.md5(q.lower().encode()).hexdigest()}:{requested.key()}"
+    )
     if dossier_ver:
         cache_key += f":d{dossier_ver}"
+
     try:
         cached = await redis_client.get(cache_key)
         if cached:
@@ -155,43 +181,42 @@ async def ai_search(
         
     fts_query = " OR ".join(fts_words) if fts_words else "ничего"
 
-    # 3. Ищем 20 кандидатов
-    sql = text("""
-        WITH vector_matches AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:vec AS vector)) AS rank
-            FROM document_chunks
-            WHERE embedding IS NOT NULL
-            ORDER BY embedding <=> CAST(:vec AS vector)
-            LIMIT 20
-        ),
-        text_matches AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank(search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC) AS rank
-            FROM document_chunks
-            WHERE search_tsv @@ websearch_to_tsquery('russian', :fts_q)
-            LIMIT 20
+    # 3. Ищем 20 кандидатов в ветке дерева; при пустом узком фильтре расширяем контекст.
+    rows: list = []
+    applied = requested
+    context_fallback = "none" if requested.is_empty else "global"
+    for level_filters, level_name in filter_levels(requested):
+        sql_text, sql_params = build_chunk_search_sql(level_filters)
+        attempt = await db.execute(
+            text(sql_text), {**sql_params, "vec": str(query_vector), "fts_q": fts_query}
         )
-        SELECT m.title, c.content, 
-               (COALESCE(1.0 / (60 + v.rank), 0.0) + COALESCE(1.0 / (60 + t.rank), 0.0)) AS score
-        FROM document_chunks c
-        JOIN materials m ON m.id = c.material_id
-        LEFT JOIN vector_matches v ON v.id = c.id
-        LEFT JOIN text_matches t ON t.id = c.id
-        WHERE v.id IS NOT NULL OR t.id IS NOT NULL
-        ORDER BY score DESC
-        LIMIT 20
-    """)
-    
-    rows = (await db.execute(sql, {"vec": str(query_vector), "fts_q": fts_query})).all()
-    
+        attempt_rows = attempt.all()
+        if attempt_rows:
+            rows = attempt_rows
+            applied = level_filters
+            context_fallback = level_name
+            break
+    if context_fallback != ("none" if requested.is_empty else "global"):
+        print(f"DEBUG: фильтры дерева {requested.key()} → ступень {context_fallback}")
+
+    applied_context = applied.as_dict()
+    requested_context = requested.as_dict()
+
     # Заглушка только если пусты ВСЕ источники: чанки, досье преподавателей и статьи.
     if not rows and not teachers_ctx and not articles:
         return {
             "answer": "В базе нет информации по этому запросу.",
             "sources": [],
-            "teachers": [{"id": t["id"], "full_name": t["full_name"]} for t in teachers_ctx],
+            "teachers": [
+                {"id": t["id"], "full_name": t["full_name"], "aliases": t.get("aliases", [])}
+                for t in teachers_ctx
+            ],
             "knowledge_articles": [
                 {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
             ],
+            "applied_context": applied_context,
+            "requested_context": requested_context,
+            "context_fallback": context_fallback,
         }
 
     # 4. МАГИЯ РЕРАНКЕРА (только если в библиотеке есть чанки)
@@ -225,10 +250,16 @@ async def ai_search(
     result = {
         "answer": answer,
         "sources": sources,
-        "teachers": [{"id": t["id"], "full_name": t["full_name"]} for t in teachers_ctx],
+        "teachers": [
+            {"id": t["id"], "full_name": t["full_name"], "aliases": t.get("aliases", [])}
+            for t in teachers_ctx
+        ],
         "knowledge_articles": [
             {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
         ],
+        "applied_context": applied_context,
+        "requested_context": requested_context,
+        "context_fallback": context_fallback,
         "debug_context": [
             {
                 "rerank_score": round(float(score), 4), 

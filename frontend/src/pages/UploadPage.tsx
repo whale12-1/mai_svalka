@@ -94,6 +94,8 @@ export default function UploadPage() {
                 <option value="test">Тест</option>
                 <option value="exam">Экзамен</option>
                 <option value="report">Отчёт</option>
+                <option value="homework">ДЗ</option>
+                <option value="coursework">Курсовая</option>
                 <option value="other">Другое</option>
               </select>
             </div>

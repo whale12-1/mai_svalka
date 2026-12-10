@@ -50,9 +50,13 @@ class CrawlContext:
         self.run_id = run_id
         self.source_id = int(source["id"])
         self.stats = RunStats()
-        self.matcher = SubjectMatcher(repository.list_subjects())
+        subjects = repository.list_subjects()
+        self.matcher = SubjectMatcher(subjects)
         self.ai = GigaChatJSON(settings)
         self.department_map = repository.department_ids_by_code()
+        # Справочники для явной привязки материала к дереву знаний (без догадок в backend).
+        self.institute_map = repository.institute_ids_by_number()
+        self.subject_map = {str(item["canonical_name"]): int(item["id"]) for item in subjects}
         self.limiter = RateLimiter(settings.delay_min, settings.delay_max)
         self.ingested = 0
 
@@ -142,6 +146,8 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                     db_type=classification["db_type"],
                     source_url=downloaded.url,
                     sha256=downloaded.sha256,
+                    institute_id=ctx.institute_map.get(classification.get("institute_number") or 0),
+                    subject_id=ctx.subject_map.get(str(classification.get("canonical_subject") or "")),
                 )
                 if result and result.get("material_id"):
                     repository.mark_item_ingested(int(item_id), int(result["material_id"]), "ingested")
@@ -192,6 +198,8 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
                     db_type=str(findings.get("db_type") or "other"),
                     source_url=item.get("url") or downloaded.url,
                     sha256=downloaded.sha256,
+                    institute_id=ctx.institute_map.get(findings.get("institute_number") or 0),
+                    subject_id=ctx.subject_map.get(str(findings.get("canonical_subject") or "")),
                 )
         except (FileTooLarge, UnsupportedAttachment) as exc:
             repository.mark_item_ingested(int(item["id"]), None, f"download failed: {exc}")

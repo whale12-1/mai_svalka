@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 import difflib
+import re
 
 
 def _repair_keys(data, expected: list[str]):
@@ -41,12 +42,57 @@ MATERIAL_TYPE_TO_DB = {
     "типовик": "test",
     "билеты": "exam",
     "методичка": "other",
-    # ДЗ — отдельного типа в materials нет, кладём в other;
-    # курсовая ближе всего к report («Отчёт» в UI).
-    "дз": "other",
-    "курсовая": "report",
+    # Фаза 2: у ДЗ и курсовой появились собственные категории дерева знаний.
+    "дз": "homework",
+    "курсовая": "coursework",
     "другое": "other",
 }
+
+
+# --- Студенческие прозвища преподавателей ------------------------------------
+
+# Прозвища-пустышки не сохраняем (иначе «дед» привяжется к случайному преподавателю).
+NICKNAME_STOPWORDS = frozenset(
+    {
+        "препод", "преподаватель", "препода", "преподша", "учитель", "училка",
+        "дед", "деды", "старик", "мужик", "мужики", "дядька", "женщина", "бабка",
+        "бабушка", "тетя", "парень", "чел", "муж", "шеф", "товарищ", "гражданин",
+    }
+)
+NICKNAME_LIMIT = 5
+_MIN_NICKNAME_LEN = 3
+_MAX_NICKNAME_LEN = 30
+
+
+def normalize_nicknames(value) -> list[str]:
+    """Нормализует прозвища от LLM: lower, ё→е, пунктуация, стоп-слова, dedupe.
+
+    Копия политики backend (`app/services/teacher_context.normalize_aliases`):
+    scraper не может импортировать backend (правило изоляции от ML).
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = re.split(r"[,;\n]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(item) for item in value]
+    else:
+        raw = [str(value)]
+
+    result: list[str] = []
+    for item in raw:
+        text_value = str(item).strip().lower().replace("ё", "е")
+        text_value = re.sub(r"[^а-яa-z\- ]", "", text_value)
+        text_value = re.sub(r"\s+", " ", text_value).strip(" -")
+        if not (_MIN_NICKNAME_LEN <= len(text_value) <= _MAX_NICKNAME_LEN):
+            continue
+        if text_value in NICKNAME_STOPWORDS or text_value.isdigit():
+            continue
+        if text_value not in result:
+            result.append(text_value)
+        if len(result) >= NICKNAME_LIMIT:
+            break
+    return result
 
 
 class MaterialClassification(BaseModel):
@@ -140,6 +186,8 @@ class TeacherProfileLLM(BaseModel):
     requirements_summary: str = Field(default="", max_length=1200)
     exam_tips: str = Field(default="", max_length=1200)
     ai_assistant_instructions: list[str] = Field(default_factory=list, max_length=6)
+    # Студенческие прозвища («чеча») — только те, что явно встречаются в отзывах.
+    nicknames: list[str] = Field(default_factory=list, max_length=NICKNAME_LIMIT)
     confidence: float = Field(default=0.5, ge=0, le=1)
 
     @model_validator(mode="before")
@@ -149,9 +197,14 @@ class TeacherProfileLLM(BaseModel):
             data,
             [
                 "teaching_style", "strictness_score", "requirements_summary",
-                "exam_tips", "ai_assistant_instructions", "confidence",
+                "exam_tips", "ai_assistant_instructions", "nicknames", "confidence",
             ],
         )
+
+    @field_validator("nicknames", mode="before")
+    @classmethod
+    def _normalize_nicknames(cls, value):
+        return normalize_nicknames(value)
 
     @field_validator("teaching_style", mode="before")
     @classmethod

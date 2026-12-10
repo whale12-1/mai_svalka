@@ -25,8 +25,20 @@ class Material(Base):
     course: Mapped[int | None] = mapped_column(Integer, nullable=True)
     semester: Mapped[int | None] = mapped_column(Integer, nullable=True)
     teacher: Mapped[str] = mapped_column(String(200), default="")
-    type: Mapped[str] = mapped_column(String(30), default="other", index=True)  # lecture|lab|test|exam|report|other
+    # lecture|lab|test|exam|report|homework|coursework|other
+    type: Mapped[str] = mapped_column(String(30), default="other", index=True)
     tags: Mapped[list[str]] = mapped_column(ARRAY(String), default=list)
+
+    # --- Привязка к дереву знаний (nullable: старые загрузки только с текстом) ---
+    institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    subject_id: Mapped[int | None] = mapped_column(
+        ForeignKey("subjects.id", ondelete="SET NULL"), nullable=True
+    )
+    teacher_id: Mapped[int | None] = mapped_column(
+        ForeignKey("teachers.id", ondelete="SET NULL"), nullable=True
+    )
 
     uploader_hash: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("anonymous_users.token_hash"), nullable=True
@@ -48,6 +60,13 @@ class Material(Base):
         # В классе Material оставляем только этот индекс:
     __table_args__ = (
         Index("ix_materials_search_tsv", "search_tsv", postgresql_using="gin"),
+        # Составные индексы дерева знаний (миграция b7d1f4c2a9e3):
+        # вкладки карточки преподавателя + список материалов вкладки.
+        Index("ix_materials_teacher_subject_type", "teacher_id", "subject_id", "type"),
+        # преподаватели предмета.
+        Index("ix_materials_subject_teacher", "subject_id", "teacher_id"),
+        # предметы института.
+        Index("ix_materials_institute_subject", "institute_id", "subject_id"),
         # Строку про ix_materials_vector удаляем!
     )
 

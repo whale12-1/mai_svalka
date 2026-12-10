@@ -46,6 +46,8 @@ class TeacherBriefOut(BaseModel):
     id: int
     full_name: str
     surname: str
+    # Студенческие прозвища в нижнем регистре («чеча»).
+    aliases: list[str] = Field(default_factory=list)
     department_id: int | None = None
     department_code: str | None = None
     academic_degree: str | None = None
@@ -86,6 +88,8 @@ class TeacherUpdateIn(BaseModel):
     requirements_summary: str | None = None
     exam_tips: str | None = None
     ai_assistant_instructions: str | None = None
+    # Студенческие прозвища: нормализуются на стороне API (lower, ё→е, стоп-слова).
+    aliases: list[str] | None = None
 
 
 class TeacherListOut(BaseModel):
@@ -179,3 +183,90 @@ class QueueItemOut(BaseModel):
 
 class ModerationDecisionIn(BaseModel):
     note: str | None = None
+
+
+# --- Дерево знаний: Институт → Предмет → Преподаватель → Категории материалов ---
+
+class InstituteNodeOut(BaseModel):
+    id: int
+    number: int
+    name: str
+    short_name: str | None = None
+    departments_count: int = 0
+    subjects_count: int = 0
+    teachers_count: int = 0
+    materials_count: int = 0
+
+
+class SubjectNodeOut(BaseModel):
+    id: int
+    canonical_name: str
+    aliases: list[str] = Field(default_factory=list)
+    department_id: int | None = None
+    teachers_count: int = 0
+    materials_count: int = 0
+
+
+class TeacherNodeOut(BaseModel):
+    id: int
+    full_name: str
+    surname: str
+    aliases: list[str] = Field(default_factory=list)
+    department_id: int | None = None
+    department_code: str | None = None
+    teaching_style: str | None = None
+    strictness_score: float | None = None
+    reviews_count: int = 0
+    materials_count: int = 0
+
+
+class MaterialTabOut(BaseModel):
+    """Вкладка материалов: только непустые категории (`count > 0`)."""
+
+    type: str
+    label: str
+    count: int
+
+
+class TeacherMaterialOut(BaseModel):
+    id: int
+    title: str
+    type: str
+    type_label: str
+    discipline: str = ""
+    course: int | None = None
+    semester: int | None = None
+    score: int = 0
+    created_at: datetime | None = None
+
+
+class TeacherMaterialsOut(BaseModel):
+    items: list[TeacherMaterialOut] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    tabs: list[MaterialTabOut] = Field(default_factory=list)
+
+
+class TeacherCardOut(BaseModel):
+    id: int
+    full_name: str
+    surname: str
+    aliases: list[str] = Field(default_factory=list)
+    department_id: int | None = None
+    department_code: str | None = None
+    department_name: str | None = None
+    institute_id: int | None = None
+    institute_number: int | None = None
+    academic_degree: str | None = None
+    official_url: str | None = None
+    teaching_style: str | None = None
+    strictness_score: float | None = None
+    requirements_summary: str | None = None
+    exam_tips: str | None = None
+    ai_assistant_instructions: str | None = None
+    reviews_count: int = 0
+    reviews: list[TeacherReviewOut] = Field(default_factory=list)
+    tabs: list[MaterialTabOut] = Field(default_factory=list)
+    materials_total: int = 0
+    subject_id: int | None = None

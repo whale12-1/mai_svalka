@@ -58,3 +58,59 @@ def test_teacher_surname_is_indexed():
         ).scalars().all()
     assert "surname" in columns
     assert any("surname" in name for name in indexes)
+
+
+def test_materials_have_tree_columns_and_set_null_foreign_keys():
+    """Миграция b7d1f4c2a9e3: nullable FK на институт/предмет/преподавателя."""
+    with session() as db:
+        columns = {
+            row[0]
+            for row in db.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'materials'"
+                )
+            ).all()
+        }
+        fks = db.execute(
+            text(
+                """
+                SELECT kcu.column_name, ccu.table_name, rc.delete_rule
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu
+                  ON kcu.constraint_name = tc.constraint_name
+                JOIN information_schema.constraint_column_usage ccu
+                  ON ccu.constraint_name = tc.constraint_name
+                JOIN information_schema.referential_constraints rc
+                  ON rc.constraint_name = tc.constraint_name
+                WHERE tc.table_name = 'materials' AND tc.constraint_type = 'FOREIGN KEY'
+                """
+            )
+        ).all()
+
+    expected = {
+        "institute_id": ("institutes", "SET NULL"),
+        "subject_id": ("subjects", "SET NULL"),
+        "teacher_id": ("teachers", "SET NULL"),
+    }
+    for column in expected:
+        assert column in columns, f"materials.{column} отсутствует"
+
+    targets = {row[0]: (row[1], row[2]) for row in fks}
+    for column, target in expected.items():
+        assert targets.get(column) == target, f"{column} → {targets.get(column)}"
+
+
+def test_teachers_aliases_is_jsonb_not_null():
+    """`teachers.aliases` — JSONB NOT NULL DEFAULT '[]' (прозвища студентов)."""
+    with session() as db:
+        row = db.execute(
+            text(
+                "SELECT data_type, is_nullable, column_default FROM information_schema.columns "
+                "WHERE table_name = 'teachers' AND column_name = 'aliases'"
+            )
+        ).first()
+    assert row is not None, "teachers.aliases отсутствует"
+    assert row[0] == "jsonb"
+    assert row[1] == "NO"
+    assert row[2] is not None and "[]" in row[2]

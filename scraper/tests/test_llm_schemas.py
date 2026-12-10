@@ -101,17 +101,19 @@ def test_material_classification_repairs_dirty_keys():
 
 
 def test_material_type_supports_homework_and_coursework():
-    """Расширенные типы: ДЗ и курсовая (валидация + маппинг в materials.type)."""
+    """Расширенные типы: у ДЗ и курсовой собственные категории в materials.type."""
     homework = MaterialClassification.model_validate({"material_type": "Домашнее задание"})
     assert homework.material_type == "дз"
-    assert MATERIAL_TYPE_TO_DB["дз"] == "other"
+    assert MATERIAL_TYPE_TO_DB["дз"] == "homework"
 
     coursework = MaterialClassification.model_validate({"material_type": "Курсовая работа"})
     assert coursework.material_type == "курсовая"
-    assert MATERIAL_TYPE_TO_DB["курсовая"] == "report"
+    assert MATERIAL_TYPE_TO_DB["курсовая"] == "coursework"
 
     project = MaterialClassification.model_validate({"material_type": "курсовой проект"})
     assert project.material_type == "курсовая"
+    assert MATERIAL_TYPE_TO_DB["курсовая"] == "coursework"
+
 
 
 def test_deepseek_json_mode_always_mentions_json():

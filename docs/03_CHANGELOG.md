@@ -1,6 +1,76 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — Фаза 2: дерево знаний, `homework`/`coursework`, прозвища, фильтры `/search/ai`
+
+Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**.
+Миграция: **`b7d1f4c2a9e3`** (`materials tree links + teacher aliases`).
+
+### БД и миграции
+| Файл | Что именно |
+|---|---|
+| `backend/alembic/versions/b7d1f4c2a9e3_materials_tree_links_and_teacher_aliases.py` | **новый**: `materials.institute_id/subject_id/teacher_id` (nullable FK `ON DELETE SET NULL`), 3 составных индекса, `teachers.aliases JSONB NOT NULL DEFAULT '[]'`, комментарий допустимых `materials.type`; полный `downgrade` |
+| `backend/app/seeds/backfill_material_links.py` | **новый**: идемпотентный backfill FK по текстовым полям (номер/имя института, канон/алиас предмета, фамилия/ФИО/прозвище); однофамильцы не привязываются, защита от `CardinalityViolation` (`DISTINCT ON` / `GROUP BY ... HAVING count(DISTINCT)=1`) |
+
+### Backend
+| Файл | Что именно |
+|---|---|
+| `backend/app/models.py` | `Material.institute_id/subject_id/teacher_id` + 3 составных `Index` в `__table_args__` |
+| `backend/app/models_knowledge.py` | `Teacher.aliases` (JSONB, `NOT NULL DEFAULT '[]'`) |
+| `backend/app/services/material_types.py` | **новый**: `MATERIAL_TYPES`, `MATERIAL_TYPE_LABELS` (`homework → «ДЗ»`, `coursework → «Курсовые»`), `normalize_material_type`, `type_label` |
+| `backend/app/services/chunk_filters.py` | **новый**: `SearchFilters`, `filter_levels` (`full → without_type → without_institute → teacher_only → subject_only → global` с дедупликацией), `build_chunk_search_sql` (RRF + CTE `scope` по ветке дерева). Без torch |
+| `backend/app/services/materials_service.py` | `resolve_material_links` + `_DirectoryCache` (TTL 60 c, `asyncio.Lock`, атомарная подмена ссылки, `teachers.aliases` через `nickname_forms`), `parse_institute_number`, `normalize_lookup_key`; `create_material_record` принимает `institute_id/subject_id/teacher_id` |
+| `backend/app/services/teacher_context.py` | `nickname_forms` (падежи прозвищ), `normalize_aliases`, `TeacherBrief.aliases`, `_SURNAME_INDEX` + `asyncio.Lock` + атомарная подмена; `detect_teachers` ищет только по `{tok} ∪ surname_stems(tok)`; `load_dossier_by_pk`; в промпте «Студенты называют: …» |
+| `backend/app/routers/tree.py` | **новый**: 5 эндпоинтов `/tree/*`; 404 на несуществующие id, 400 на неизвестный `type` |
+| `backend/app/routers/search.py` | `/search/ai`: `institute_id/subject_id/teacher_id/material_type`, досье по PK при явном `teacher_id`, поиск чанков по лестнице фолбэка, `applied_context`/`requested_context`/`context_fallback`, фильтры в ключе Redis, `aliases` в `teachers[]` |
+| `backend/app/routers/materials.py` | `POST /materials` и `PATCH /materials/{id}`: опциональные FK, пересчёт привязки при правке полей дерева, `MaterialOut` отдаёт FK |
+| `backend/app/routers/ingest.py` | `POST /internal/ingest/material`: опциональные `institute_id/subject_id/teacher_id` |
+| `backend/app/routers/teachers.py` | `PATCH /teachers/{id}`: `aliases` с нормализацией и явным `updated_at = now()`; `_brief` отдаёт `aliases`; материалы ищутся и по `teacher_id` |
+| `backend/app/schemas.py`, `schemas_knowledge.py` | `MaterialOut` + FK; `TeacherBriefOut.aliases`; `TeacherUpdateIn.aliases`; схемы дерева (`InstituteNodeOut`, `SubjectNodeOut`, `TeacherNodeOut`, `MaterialTabOut`, `TeacherMaterialOut`, `TeacherMaterialsOut`, `TeacherCardOut`) |
+| `backend/app/main.py` | роутер `tree` подключён |
+
+
+### Scraper
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/ai/schemas.py` | `MATERIAL_TYPE_TO_DB`: `дз → homework`, `курсовая → coursework`; `TeacherProfileLLM.nicknames` (≤5), `normalize_nicknames` (lower, ё→е, длина 3..30, стоп-слова, dedupe) |
+| `scraper/scraper/ai/prompts.py` | правило про `nicknames` в `PROFILER_SYSTEM`, поле в `PROFILER_SCHEMA`, `nicknames: []` в stub |
+| `scraper/scraper/ai/profiler.py` | `build_profile` возвращает `nicknames` |
+| `scraper/scraper/repository.py` | `save_profile` мёржит прозвища в `teachers.aliases` (`jsonb_agg(DISTINCT)`, `updated_at = now()`); `institute_ids_by_number()` |
+| `scraper/scraper/models.py` | `teachers.aliases`; новая таблица-контракт `materials` (с FK дерева) для parity-теста |
+| `scraper/scraper/pipeline/materials.py` | `ingest_file(..., institute_id, subject_id, teacher_id)` — явные ID в теле ингеста |
+| `scraper/scraper/crawler.py` | `CrawlContext` строит `institute_map`/`subject_map` и передаёт ID при ингесте |
+
+### Frontend
+| Файл | Что именно |
+|---|---|
+| `frontend/src/pages/UploadPage.tsx` | в `<select>` типа добавлены `homework` («ДЗ») и `coursework` («Курсовая») — аддитивно |
+
+### Тесты
+| Файл | Что именно |
+|---|---|
+| `scraper/tests/test_llm_schemas.py` | ожидания `дз → homework`, `курсовая → coursework` |
+| `scraper/tests/test_profiler_nicknames.py` | **новый**: нормализация/стоп-слова/лимит, `nicknames` в `TeacherProfileLLM`, stub пуст, `build_profile` |
+| `scraper/tests/test_material_type_db.py` | **новый**: маппинг типов ⊆ допустимых значений + комментарий колонки в БД |
+| `scraper/tests/test_tree_indexes.py` | **новый**: наличие/порядок колонок составных индексов + `EXPLAIN` с `enable_seqscan = off` |
+| `scraper/tests/test_schema_parity.py` | +2 теста: FK `SET NULL` у `materials`, `teachers.aliases JSONB NOT NULL` |
+| `backend/tests/test_teacher_detect.py` | падежи прозвища («чеча/чечи/чече/чечу/чечей»), `nickname_forms`, негативы («чеченец»), восстановление алиасов |
+| `backend/tests/test_chunk_filters.py` | **новый**: типы/ярлыки, лестница фолбэка, SQL-фрагменты, отсутствие ML-импортов |
+| `backend/tests/test_material_resolve.py` | **новый**: `parse_institute_number`, `normalize_lookup_key`, живой резолв (текст→ID, ID→текст, прозвище, неизвестное → `None`) |
+
+### Данные стенда
+* `alembic current` → `b7d1f4c2a9e3`; backfill связал оба старых материала (`institute_id=8`, `subject_id=1`);
+* `teachers.id=5` «Чечиков А.Б.»: `aliases=["чеча"]` (через `PATCH /teachers/5`);
+* добавлены 2 демо-материала через `POST /materials`: `id=3` (`homework`, «ДЗ №1»), `id=4` (`lab`, «Лаба №2») —
+  оба с `institute_id=8`, `subject_id=1`, `teacher_id=5` (второй — по прозвищу `teacher="Чеча"`).
+
+### Исправленные проблемы
+1. `homework`/`coursework` раньше сплющивались в `other`/`report` — теперь это отдельные категории во всех слоях.
+2. `/tree/teachers/{id}/card` не тащит все отзывы в память: отдельный `SELECT … LIMIT 20`.
+3. Кэш справочников в `materials_service` потокобезопасен (`asyncio.Lock` + атомарная подмена) и учитывает прозвища.
+4. Однофамильцы без инициалов/кафедры больше не привязываются к случайному преподавателю (и в runtime-резолве, и в SQL-backfill).
+
 ## 2026-12-10 — DeepSeek как основной LLM, named volume `hf_cache`, типы `дз`/`курсовая`
+
 
 Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**.
 

@@ -24,6 +24,9 @@ async def ingest_material(
     type: str = Form("other"),
     source_url: str = Form(""),
     file_sha256: str | None = Form(None),
+    institute_id: int | None = Form(None),
+    subject_id: int | None = Form(None),
+    teacher_id: int | None = Form(None),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
@@ -61,6 +64,9 @@ async def ingest_material(
         tags=tag_list,
         uploader_hash=None,
         files=[(file.filename or "file.bin", data, file.content_type or "application/octet-stream")],
+        institute_id=institute_id,
+        subject_id=subject_id,
+        teacher_id=teacher_id,
     )
 
     return {
