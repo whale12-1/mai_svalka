@@ -57,7 +57,6 @@ class TeacherReviewsAdapter(UniversalWebAdapter):
     def __init__(self, source: dict[str, Any], settings) -> None:
         super().__init__(source, settings)
         self._detail_re: re.Pattern[str] | None = None
-        self._seeds: set[str] | None = None
         # карточка (канонический URL) → anchor-текст ссылки на неё.
         self._link_titles: dict[str, str] = {}
         self._compile_detail_regex()
@@ -99,23 +98,6 @@ class TeacherReviewsAdapter(UniversalWebAdapter):
         if not seeds:
             seeds = [self.source["base_url"]]
         return seeds
-
-    def _canonical(self, url: str) -> str:
-        return (
-            canonicalize_url(
-                url,
-                self.source.get("base_url"),
-                keep_trailing_slash=bool(self.config.get("keep_trailing_slash")),
-            )
-            or url
-        )
-
-    def _seed_set(self) -> set[str]:
-        if self._seeds is None:
-            seeds = {self._canonical(url) for url in self.seed_urls()}
-            seeds.discard("")
-            self._seeds = seeds
-        return self._seeds
 
     def should_follow(self, url: str) -> bool:
         """Стартовые страницы обходим всегда, остальные — только по detail_link_regex."""

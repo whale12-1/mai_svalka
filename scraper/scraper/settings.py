@@ -29,6 +29,12 @@ def _bool(name: str, default: bool = False) -> bool:
     return _str(name, "1" if default else "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _list(name: str, default: str = "") -> tuple[str, ...]:
+    """Список через запятую → кортеж без пустых элементов (для доменов)."""
+    raw = _str(name, default)
+    return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -54,6 +60,9 @@ class Settings:
     max_file_mb: int
     max_ingest_per_run: int
     auto_approve_confidence: float
+    # Официальные домены МАИ: для них порог авто-одобрения ниже (файл заведомо учебный).
+    trusted_domains: tuple[str, ...]
+    auto_approve_confidence_official: float
 
     tick_seconds: int
     profile_batch: int
@@ -129,6 +138,10 @@ def get_settings() -> Settings:
         max_file_mb=_int("SCRAPER_MAX_FILE_MB", 25),
         max_ingest_per_run=_int("SCRAPER_MAX_INGEST_PER_RUN", 5),
         auto_approve_confidence=_float("SCRAPER_AUTO_APPROVE_CONFIDENCE", 0.75),
+        trusted_domains=_list("SCRAPER_TRUSTED_DOMAINS", "mai.ru,institutes.mai.ru"),
+        auto_approve_confidence_official=_float(
+            "SCRAPER_AUTO_APPROVE_CONFIDENCE_OFFICIAL", 0.6
+        ),
         tick_seconds=_int("SCRAPER_TICK_SECONDS", 60),
         profile_batch=_int("SCRAPER_PROFILE_BATCH", 2),
         min_reviews_for_profile=_int("SCRAPER_MIN_REVIEWS", 3),

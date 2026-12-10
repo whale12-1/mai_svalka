@@ -305,6 +305,23 @@ def institute_ids_by_number() -> dict[int, int]:
     return {int(row[0]): int(row[1]) for row in rows}
 
 
+def subject_institute_ids() -> dict[str, int]:
+    """Каноническое название предмета → institute_id (через кафедру предмета).
+
+    Нужно, когда ИИ определил предмет, но не определил институт: материал всё равно
+    попадает в дерево знаний (`materials.institute_id`), а не висит без привязки.
+    """
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT s.canonical_name, d.institute_id "
+                "FROM subjects s JOIN departments d ON d.id = s.department_id "
+                "WHERE d.institute_id IS NOT NULL"
+            )
+        ).all()
+    return {str(row[0]): int(row[1]) for row in rows}
+
+
 def list_subjects() -> list[dict[str, Any]]:
     with session() as db:
         rows = db.execute(

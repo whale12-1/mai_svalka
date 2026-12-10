@@ -14,6 +14,19 @@ def get_embedding(text: str) -> list[float]:
     """Возвращает векторное представление текста (384 числа)."""
     return embed_model.encode(text).tolist()
 
+
+def get_embeddings(texts: list[str], batch_size: int = 16) -> list[list[float]]:
+    """Батч-эмбеддинги: одна прогонка модели на пачку чанков.
+
+    Вызов `encode()` на каждый чанк даёт ~14 с/чанк на CPU, поэтому реальный PDF
+    на 600–800 чанков обрабатывался часами. Пачка из 16 текстов ускоряет обработку
+    на порядок при том же результате (без нормализации — как в `get_embedding`).
+    """
+    if not texts:
+        return []
+    vectors = embed_model.encode(texts, batch_size=batch_size)
+    return [vector.tolist() for vector in vectors]
+
 print("Загрузка реранкера DiTy/cross-encoder-russian-msmarco...")
 reranker_model = CrossEncoder('DiTy/cross-encoder-russian-msmarco', max_length=512)
 

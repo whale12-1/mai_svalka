@@ -8,9 +8,18 @@ from celery import Celery
 from sqlalchemy import text, create_engine
 from .config import settings
 from . import storage
-from .ai_service import get_embedding, extract_metadata_sync
+from .ai_service import get_embeddings, extract_metadata_sync
 
 celery_app = Celery("hub", broker=settings.redis_url, backend=settings.redis_url)
+
+# PostgreSQL не принимает NUL (0x00) в текстовых параметрах, а реальные PDF МАИ
+# (например, учебные пособия кафедры 801) содержат такие байты после извлечения
+# текста. Остальные управляющие символы C0 (кроме \t и \n) тоже вырезаем.
+_CONTROL_CHARS = {code: None for code in range(0x20) if code not in (0x09, 0x0A)}
+
+# Батч эмбеддингов: реальные PDF МАИ дают 400–900 чанков, поштучный encode()
+# на CPU занимает ~14 с на чанк. Пачка из 16 ускоряет обработку на порядок.
+EMBED_BATCH_SIZE = 16
 
 def update_status(material_id: int, status: str):
     """Вспомогательная функция для безопасного обновления статуса в БД."""
@@ -23,6 +32,7 @@ def update_status(material_id: int, status: str):
         print(f"Не удалось обновить статус на {status}: {e}")
 
 def clean_extracted_text(text: str) -> str:
+    text = text.translate(_CONTROL_CHARS)
     text = re.sub(r'([а-я])([А-Я])', r'\1 \2', text)
     text = re.sub(r' +', ' ', text)
     return text
@@ -118,11 +128,13 @@ def process_pdf_file(material_id: int, storage_key: str):
         sync_db_url = settings.database_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
         engine = create_engine(sync_db_url)
         
+        # Две КОРОТКИЕ транзакции (правило проекта: не держать транзакцию при долгих
+        # операциях). Иначе UPDATE materials висит минутами, пока считаются эмбеддинги,
+        # и блокирует backfill/правки (в pg_stat_activity — `idle in transaction`).
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM document_chunks WHERE material_id = :id"), {"id": material_id})
-            
             conn.execute(text("""
-                UPDATE materials 
+                UPDATE materials
                 SET content_text = :extracted_text,
                     title = CASE WHEN title = '' OR title IS NULL THEN :ai_title ELSE title END,
                     discipline = CASE WHEN discipline = '' OR discipline IS NULL THEN :ai_disc ELSE discipline END,
@@ -131,33 +143,40 @@ def process_pdf_file(material_id: int, storage_key: str):
                     search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,'') || ' ' || :extracted_text)
                 WHERE id = :id
             """), {
-                "extracted_text": extracted_text, 
+                "extracted_text": extracted_text,
                 "id": material_id,
                 "ai_title": ai_title,
                 "ai_disc": ai_disc,
                 "ai_teacher": ai_teacher,
-                "ai_course": ai_course
+                "ai_course": ai_course,
             })
+            meta = conn.execute(
+                text("SELECT title, discipline FROM materials WHERE id = :id"), {"id": material_id}
+            ).fetchone()
 
-            result = conn.execute(text("SELECT title, discipline FROM materials WHERE id = :id"), {"id": material_id}).fetchone()
-            final_title = result[0] if result and result[0] else "Без названия"
-            final_disc = result[1] if result and result[1] else "Общее"
-            
-            context_header = f"Предмет: {final_disc}. Документ: {final_title}.\n\n"
+        final_title = (meta[0] if meta and meta[0] else "") or "Без названия"
+        final_disc = (meta[1] if meta and meta[1] else "") or "Общее"
+        context_header = f"Предмет: {final_disc}. Документ: {final_title}.\n\n"
 
-            for i, chunk in enumerate(chunks):
-                contextualized_chunk = context_header + chunk
-                vector = get_embedding(contextualized_chunk)
-                
-                conn.execute(text("""
-                    INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
-                    VALUES (:mid, :content, :vec, to_tsvector('russian', :content))
-                """), {
-                    "mid": material_id, 
-                    "content": contextualized_chunk,
-                    "vec": str(vector)
-                })
-        
+        # Эмбеддинги считаем ВНЕ транзакции, чанки пишем пачками (короткий коммит на пачку):
+        # прогресс виден в БД, блокировки не держатся, падение не теряет всё.
+        contextualized = [context_header + chunk for chunk in chunks]
+        inserted = 0
+        for start in range(0, len(contextualized), EMBED_BATCH_SIZE):
+            batch = contextualized[start : start + EMBED_BATCH_SIZE]
+            vectors = get_embeddings(batch)
+            with engine.begin() as conn:
+                for chunk, vector in zip(batch, vectors):
+                    conn.execute(text("""
+                        INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
+                        VALUES (:mid, :content, :vec, to_tsvector('russian', :content))
+                    """), {
+                        "mid": material_id,
+                        "content": chunk,
+                        "vec": str(vector),
+                    })
+            inserted += len(batch)
+
         update_status(material_id, 'ready')
         print(f"Файл {storage_key} успешно обработан. Всего чанков: {len(chunks)}.")
 

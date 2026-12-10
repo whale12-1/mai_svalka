@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..logging_setup import get_logger
 from ..settings import Settings
@@ -11,6 +12,25 @@ from .prompts import CLASSIFIER_SYSTEM, STUB_CLASSIFICATION, build_classifier_us
 from .schemas import MATERIAL_TYPE_TO_DB, MaterialClassification
 
 logger = get_logger("ai.classifier")
+
+
+def is_trusted_domain(url: str, domains: tuple[str, ...] | list[str]) -> bool:
+    """Хост файла относится к официальному домену МАИ (`mai.ru`, `institutes.mai.ru`)."""
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return False
+    for domain in domains or ():
+        domain = str(domain).lower().lstrip(".").strip()
+        if domain and (host == domain or host.endswith("." + domain)):
+            return True
+    return False
+
+
+def auto_approve_threshold(settings: Settings, url: str) -> float:
+    """Порог автопубликации: ниже для файлов с официальных доменов вуза."""
+    if is_trusted_domain(url, settings.trusted_domains):
+        return min(settings.auto_approve_confidence, settings.auto_approve_confidence_official)
+    return settings.auto_approve_confidence
 
 
 class SubjectMatcher:
@@ -87,9 +107,10 @@ def classify_material(
     )
     subject = matcher.match(subject_source)
 
+    threshold = auto_approve_threshold(settings, url)
     auto_approve = (
         parsed.is_educational
-        and parsed.confidence >= settings.auto_approve_confidence
+        and parsed.confidence >= threshold
         and parsed.material_type != "другое"
     )
 
@@ -105,4 +126,5 @@ def classify_material(
         "teacher_name": parsed.teacher_name,
         "clean_title": parsed.clean_title,
         "auto_approve": auto_approve,
+        "auto_approve_threshold": threshold,
     }

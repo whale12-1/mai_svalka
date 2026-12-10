@@ -94,7 +94,16 @@ def cmd_profile(args: argparse.Namespace) -> int:
 def cmd_reprofile(args: argparse.Namespace) -> int:
     from .scheduler import profile_pending
 
-    settings = dataclasses.replace(get_settings(), profile_batch=int(args.limit or 2))
+    base = get_settings()
+    min_reviews = (
+        int(args.min_reviews)
+        if getattr(args, "min_reviews", None) is not None
+        else base.min_reviews_for_profile
+    )
+    settings = dataclasses.replace(
+        base, profile_batch=int(args.limit or 2), min_reviews_for_profile=min_reviews
+    )
+    print(f"Профилирую преподавателей с отзывами >= {min_reviews} (лимит {settings.profile_batch})")
     done = profile_pending(settings)
     print(f"Досье обновлено: {done}")
     return 0
@@ -267,6 +276,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_re = sub.add_parser("reprofile", help="обновить устаревшие досье")
     p_re.add_argument("--limit", type=int, default=2)
+    p_re.add_argument(
+        "--min-reviews",
+        type=int,
+        default=None,
+        help="минимум отзывов для досье (по умолчанию SCRAPER_MIN_REVIEWS)",
+    )
     p_re.set_defaults(func=cmd_reprofile)
 
     p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")

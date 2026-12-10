@@ -1,5 +1,5 @@
-# Декларативный реестр источников (Фаза 2.5 — боевой сбор знаний МАИ).
-# Селекторы и URL проверены на живых страницах из контейнера scraper.
+# Декларативный реестр источников (Фаза 2.6 — масштабирование + реальные PDF МАИ).
+# Селекторы и URL проверены на живых страницах.
 # Загрузить: docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 # Сид идемпотентен: ключ — `name`.
 sources:
@@ -50,21 +50,58 @@ sources:
     source_type: teacher_reviews
     adapter_name: teacher_reviews
     crawl_interval_hours: 168
-    max_pages: 12
+    max_pages: 25
     allowed_domains: ["mai-sten.online"]
     is_active: true
     config_json:
-      # 03 первым: на прогоне --max-pages 10 сразу цепляем институт №3
-      # и проверяем склейку ФИО с institutes.mai.ru (кафедры 301/304/305/307/313/315).
+      # 03 первым: сразу цепляем институт №3 и проверяем склейку ФИО
+      # с institutes.mai.ru (кафедры 301/304/305/307/313/315).
       list_urls:
         - "https://mai-sten.online/prepods/03/"
+        - "https://mai-sten.online/prepods/01/"
+        - "https://mai-sten.online/prepods/02/"
+        - "https://mai-sten.online/prepods/04/"
+        - "https://mai-sten.online/prepods/05/"
+        - "https://mai-sten.online/prepods/06/"
+        - "https://mai-sten.online/prepods/07/"
         - "https://mai-sten.online/prepods/08/"
         - "https://mai-sten.online/prepods/09/"
+        - "https://mai-sten.online/prepods/10/"
+        - "https://mai-sten.online/prepods/11/"
+        - "https://mai-sten.online/prepods/12/"
+        - "https://mai-sten.online/prepods/languages/"
       max_depth: 1
       save_articles: false
       max_files_per_page: 0
-      # canonicalize_url снимает «/» на конце, поэтому регекс без закрывающего слэша.
-      detail_link_regex: "^/prepods/\\d+/[a-z0-9_-]+$"
+      # canonicalize_url снимает «/» на конце пути, поэтому регекс без него.
+      # Раздел — не только цифровой: карточки есть в /languages/, /war/, /kt/ и др.
+      # Слэш после раздела обязателен, поэтому /prepods/abc.html не проходит.
+      detail_link_regex: "^/prepods/(?:\\d+|languages|war|radiovtuz|kometa|kt|strela|voskhod|pum|maino)/[a-z0-9_-]+$"
+      review_mode: meta_blocks
+      page_teacher_selector: "big font b"
+      page_teacher_name_order: surname_last
+      page_department_selector: "small font"
+      department_code_regex: "Кафедра:\\s*(\\d{2,3})"
+      meta_labels: ["Автор", "Источник", "Опубликовано"]
+      meta_date_regex: "(19|20)\\d{2}"
+      min_text_chars: 40
+
+  # --- 3b. МАИ♥СтЭн: алфавитный список ВСЕХ преподавателей -------------------
+  - name: "МАИ СтЭн — алфавитный список преподавателей"
+    base_url: "https://mai-sten.online/"
+    source_type: teacher_reviews
+    adapter_name: teacher_reviews
+    crawl_interval_hours: 336
+    max_pages: 25
+    allowed_domains: ["mai-sten.online"]
+    is_active: true
+    config_json:
+      list_urls:
+        - "https://mai-sten.online/prepods/abc.html"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 0
+      detail_link_regex: "^/prepods/(?:\\d+|languages|war|radiovtuz|kometa|kt|strela|voskhod|pum|maino)/[a-z0-9_-]+$"
       review_mode: meta_blocks
       page_teacher_selector: "big font b"
       page_teacher_name_order: surname_last
@@ -92,13 +129,13 @@ sources:
       min_article_chars: 1200
       max_files_per_page: 0
 
-  # --- 5. Институт №3: преподаватели кафедр (таблица data-table) -------------
+  # --- 5. Институт №3: преподаватели ВСЕХ кафедр (таблица data-table) --------
   - name: "МАИ — кафедры института №3 (преподаватели)"
     base_url: "https://institutes.mai.ru/"
     source_type: department
     adapter_name: mai_official
     crawl_interval_hours: 168
-    max_pages: 10
+    max_pages: 12
     allowed_domains: ["institutes.mai.ru"]
     is_active: true
     config_json:
@@ -108,6 +145,8 @@ sources:
         - "https://institutes.mai.ru/control/staff-301/"
         - "https://institutes.mai.ru/control/staff-313/"
         - "https://institutes.mai.ru/control/staff-315/"
+        - "https://institutes.mai.ru/control/staff-316/"
+        - "https://institutes.mai.ru/control/staff-317/"
         - "https://institutes.mai.ru/control/307-staff/"
       max_depth: 0
       save_articles: false
@@ -117,6 +156,27 @@ sources:
       teachers_container: "article"
       teacher_link_pattern: "ppc.php"
       department_code_regex: "staff-(\\d{3})|(\\d{3})-staff"
+
+  # --- 5b. Институт №5: кафедра 507 (новая кафедра) --------------------------
+  - name: "МАИ — институт №5: кафедра 507 (преподаватели)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 168
+    max_pages: 8
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/economics/staff-507/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      # В URL нет 3-значного кода кафедры — задаём явно.
+      department_code: "507"
 
   # --- 6. Кафедра 305: учебно-методические материалы (библиография) ----------
   - name: "МАИ — кафедра 305: учебные материалы"
@@ -137,7 +197,55 @@ sources:
       verify_ssl: false
       keep_trailing_slash: true
 
-  # --- 7. Studzona: отзывы о преподавателях МАИ ------------------------------
+  # --- 6b. Институт №3: файлы кафедр (307-library) — ВЫКЛЮЧЕН ----------------
+  # robots.txt files.mai.ru = "User-agent: * / Disallow: /" → скачивание запрещено.
+  # Все 7 файлов (gost_7.32-2017.pdf, pract.doc, dp.zip, metod.zip, chiptest.zip,
+  # fanuc.pdf, UGO01.pdf) отдаются ТОЛЬКО с files.mai.ru. Включаем, когда будет
+  # письменное разрешение МАИ: is_active: true + robots_ignore_paths ниже.
+  - name: "МАИ — институт №3: файлы кафедр (307-library)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 4
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    is_active: false
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/control/307-library/"
+      max_depth: 0
+      save_articles: false
+      max_files_per_page: 8
+      verify_ssl: false
+      keep_trailing_slash: true
+      # robots_ignore_paths: ["/site/unit/control/"]   # ← раскомментировать при разрешении
+
+  # --- 7. mai.ru: реальные PDF-методички (robots.txt разрешает) --------------
+  # Список «Учебные пособия …» → карточки изданий → файлы /upload/iblock/*.pdf
+  - name: "МАИ — учебные пособия кафедр (публикации, PDF)"
+    base_url: "https://mai.ru/"
+    source_type: edu_archive
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 20
+    allowed_domains: ["mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://mai.ru/publications/index.php?ID=9184"    # «Учебные пособия» (хаб)
+        - "https://mai.ru/publications/index.php?ID=10153"   # кафедра 806
+        - "https://mai.ru/publications/index.php?ID=9185"    # кафедра 801
+        - "https://mai.ru/publications/norm_docs/"
+      max_depth: 1
+      # Без фильтра краулер уйдёт в навигацию mai.ru и сожжёт max_pages на меню.
+      # Матчится по каноническому URL целиком; стартовые URL проходят всегда.
+      follow_link_regex: "^https://mai\\.ru/publications/(index\\.php\\?[Ii][Dd]=\\d+|norm_docs/.*)$"
+      save_articles: true
+      min_article_chars: 1000
+      max_files_per_page: 8
+      verify_ssl: false
+
+  # --- 8. Studzona: отзывы о преподавателях МАИ ------------------------------
   - name: "Studzona — отзывы о преподавателях МАИ"
     base_url: "https://studzona.com/"
     source_type: teacher_reviews

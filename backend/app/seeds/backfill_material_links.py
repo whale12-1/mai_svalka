@@ -93,6 +93,22 @@ FROM target
 WHERE m.id = target.material_id
 """
 
+INSTITUTE_BY_SUBJECT_SQL = """
+WITH target AS (
+    SELECT DISTINCT ON (m.id) m.id AS material_id, d.institute_id
+    FROM materials m
+    JOIN subjects s ON s.id = m.subject_id
+    JOIN departments d ON d.id = s.department_id
+    WHERE m.institute_id IS NULL
+      AND d.institute_id IS NOT NULL
+    ORDER BY m.id, d.institute_id
+)
+UPDATE materials m
+SET institute_id = target.institute_id
+FROM target
+WHERE m.id = target.material_id
+"""
+
 TEACHER_SQL = """
 WITH matched AS (
     SELECT m.id AS material_id, min(t.id) AS teacher_id
@@ -127,6 +143,8 @@ async def backfill_material_links(session: AsyncSession) -> dict[str, int]:
         ("institute_by_number", INSTITUTE_BY_NUMBER_SQL),
         ("institute_by_name", INSTITUTE_BY_NAME_SQL),
         ("subject", SUBJECT_SQL),
+        # институт выводим из кафедры предмета — когда ИИ дал только предмет
+        ("institute_by_subject", INSTITUTE_BY_SUBJECT_SQL),
         ("teacher", TEACHER_SQL),
     ):
         result = await session.execute(text(sql))

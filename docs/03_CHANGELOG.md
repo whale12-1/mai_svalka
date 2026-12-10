@@ -1,5 +1,38 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — Фаза 2.6: кафедра 313, реальные PDF МАИ, масштабирование mai-sten, `reprofile`
+
+Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**. Миграций нет.
+
+### Backend / БД
+| Файл | Что именно |
+|---|---|
+| `backend/app/seeds/mai_directory.py` | в `DEPARTMENTS` добавлена кафедра **313** («Кафедра 313», институт №3) — полное название МАИ не публикует |
+| `backend/app/seeds/backfill_department_313.py` | **новый**: идемпотентно привязывает 28 преподавателей `/control/staff-313/` к кафедре 313 по `normalized_name`, только при `department_id IS NULL`; печатает статистику и контрольные счётчики |
+| `backend/app/seeds/backfill_material_links.py` | **новый шаг** `INSTITUTE_BY_SUBJECT_SQL`: `materials.institute_id` выводится из кафедры предмета, когда ИИ определил предмет, но не институт |
+| `backend/app/worker.py` | **фикс 1 (NUL)**: `clean_extracted_text` вырезает управляющие символы C0 (реальные PDF содержат `0x00`, PostgreSQL такие параметры не принимает) — из-за этого материал №12 падал с `A string literal cannot contain NUL`; **фикс 2 (скорость)**: эмбеддинги считаются пачками по `EMBED_BATCH_SIZE = 16` вместо поштучного `get_embedding` (~14 с/чанк на CPU → ~0.7 с/чанк) |
+| `backend/app/ai_service.py` | **новое** `get_embeddings(texts, batch_size=16)` — батч-эмбеддинги без нормализации (совместимо с существующим `get_embedding`) |
+
+### Scraper
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/settings.py` | `trusted_domains` (`SCRAPER_TRUSTED_DOMAINS`, дефолт `mai.ru,institutes.mai.ru`), `auto_approve_confidence_official` (`SCRAPER_AUTO_APPROVE_CONFIDENCE_OFFICIAL`, дефолт `0.6`), хелпер `_list()` |
+| `scraper/scraper/ai/classifier.py` | `is_trusted_domain()`, `auto_approve_threshold()`: для официальных доменов порог ниже (0.6), но `is_educational` и `material_type != 'другое'` по-прежнему обязательны; в результат добавлен `auto_approve_threshold` |
+| `scraper/scraper/adapters/base.py` | **новый ключ** `config_json.follow_link_regex` (regex по каноническому URL, стартовые URL проходят всегда) + общие `_canonical`/`_seed_set` (перенесены из `teacher_reviews.py`) |
+| `scraper/scraper/crawler.py` | `_file_allowed()` — `robots.txt` проверяется **для файлов** (не только страниц) + `config_json.robots_ignore_paths`; `CrawlContext.robots`/`ignored_robot_paths`; `ingest_approved` качает файл доверенного домена клиентом `verify=False` (иначе `CERTIFICATE_VERIFY_FAILED` на цепочке Минцифры); `CrawlContext.resolve_institute_id()` + `repository.subject_institute_ids()` |
+| `scraper/scraper/repository.py` | `subject_institute_ids()` — каноническое имя предмета → `institute_id` через кафедру |
+| `scraper/scraper/__main__.py` | `reprofile --min-reviews N` (по умолчанию `SCRAPER_MIN_REVIEWS`) + печать выбранного порога |
+| `scraper/seed/sources.yaml` | **11 источников**: mai-sten 01…12 + `languages` (25 страниц), новый алфавитный `/prepods/abc.html`, институт №3 (добавлены `staff-316/317`), новая кафедра 507, новые «учебные пособия кафедр (PDF)» с `follow_link_regex`; `307-library` **выключен** (`is_active: false`) — `files.mai.ru` закрыт robots |
+| `scraper/tests/test_follow_regex.py` | **новый**: канонизация `?ID=`, `follow_link_regex` (карточки изданий да, навигация нет), seed-URL вне regex, `detail_link_regex` для нецифровых разделов mai-sten, извлечение PDF со страницы-карточки |
+| `scraper/tests/test_trusted_domains.py` | **новый**: `is_trusted_domain`, пониженный порог, запрет обхода фильтров |
+| `scraper/tests/test_robots_files.py` | **новый**: `files.mai.ru` блокируется, `robots_ignore_paths` включает исключение |
+
+### Инфраструктура и документация
+| Файл | Что именно |
+|---|---|
+| `docker-compose.yml` | убран устаревший `version: "3.9"`; том `hf_cache` помечен `external: true` (оба WARN Compose исчезли, контейнеры не пересоздавались) |
+| `docs/04_SCRAPER_SPEC.md`, `docs/05_CURRENT_STATE.md` | новые ключи конфига, env-переменные, фактическое состояние после прогонов |
+
 ## 2026-12-10 — Фаза 2: дерево знаний, `homework`/`coursework`, прозвища, фильтры `/search/ai`
 
 Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**.

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import repository
 from .adapters import create_adapter
@@ -45,7 +46,13 @@ class RunStats:
 class CrawlContext:
     """Разделяемые зависимости одного прогона (один httpx.Client на весь обход)."""
 
-    def __init__(self, settings: Settings, source: dict[str, Any], run_id: int) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        source: dict[str, Any],
+        run_id: int,
+        robots: Any = None,
+    ) -> None:
         self.settings = settings
         self.source = source
         self.run_id = run_id
@@ -57,14 +64,50 @@ class CrawlContext:
         self.department_map = repository.department_ids_by_code()
         # Справочники для явной привязки материала к дереву знаний (без догадок в backend).
         self.institute_map = repository.institute_ids_by_number()
+        # Фолбэк: институт по кафедре предмета (когда ИИ дал предмет, но не институт).
+        self.subject_institute_map = repository.subject_institute_ids()
         self.subject_map = {str(item["canonical_name"]): int(item["id"]) for item in subjects}
         self.limiter = RateLimiter(settings.delay_min, settings.delay_max)
+        # robots.txt проверяется и для файлов (см. `_file_allowed`).
+        self.robots = robots
+        self.ignored_robot_paths = [
+            str(p) for p in (self.source.get("config_json") or {}).get("robots_ignore_paths") or []
+        ]
         self.ingested = 0
+
+    def resolve_institute_id(self, classification: dict[str, Any]) -> int | None:
+        """`institute_id`: явный номер института от ИИ, иначе — по кафедре предмета."""
+        institute_id = self.institute_map.get(classification.get("institute_number") or 0)
+        if institute_id:
+            return institute_id
+        return self.subject_institute_map.get(str(classification.get("canonical_subject") or ""))
+
+
+def _file_allowed(ctx: CrawlContext, url: str) -> bool:
+    """Разрешено ли скачивание файла.
+
+    `robots.txt` — правило хоста: `files.mai.ru` отдаёт `Disallow: /`, поэтому его
+    файлы не качаем. Осознанное исключение задаётся в источнике:
+    `config_json.robots_ignore_paths: ["/site/unit/control/"]`.
+    """
+    if ctx.robots is None:
+        return True
+    path = urlsplit(url).path or "/"
+    if any(pattern and path.startswith(pattern) for pattern in ctx.ignored_robot_paths):
+        logger.info("robots.txt проигнорирован по конфигу источника: %s", url)
+        return True
+    if ctx.robots.allowed(url):
+        return True
+    logger.info("robots.txt запрещает скачивание файла %s — пропуск", url)
+    return False
 
 
 def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str) -> None:
     """Жёсткие фильтры → классификация ИИ → очередь → (авто)ингест."""
     settings = ctx.settings
+    if not _file_allowed(ctx, candidate.url):
+        ctx.stats.items_skipped += 1
+        return
     try:
         with download_attachment(client, candidate.url, settings) as downloaded:
             if repository.find_existing_file(downloaded.sha256, downloaded.md5):
@@ -147,7 +190,7 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                     db_type=classification["db_type"],
                     source_url=downloaded.url,
                     sha256=downloaded.sha256,
-                    institute_id=ctx.institute_map.get(classification.get("institute_number") or 0),
+                    institute_id=ctx.resolve_institute_id(classification),
                     subject_id=ctx.subject_map.get(str(classification.get("canonical_subject") or "")),
                 )
                 if result and result.get("material_id"):
@@ -192,6 +235,8 @@ def _enqueue_links(
 
 def ingest_approved(ctx: CrawlContext, client) -> int:
     """Отправляет в библиотеку ранее одобренные элементы (в т.ч. одобренные вручную)."""
+    from .ai.classifier import is_trusted_domain
+    from .fetching import make_client
     from .pipeline.materials import ingest_file
 
     budget = max(0, ctx.settings.max_ingest_per_run - ctx.ingested)
@@ -204,9 +249,23 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
         file_url = item.get("file_url")
         if not file_url:
             continue
+        if not _file_allowed(ctx, file_url):
+            repository.mark_item_ingested(
+                int(item["id"]), None, "robots.txt запрещает скачивание"
+            )
+            continue
+
+        # Файл мог быть найден другим источником: у mai.ru цепочка Минцифры,
+        # поэтому для доверенных доменов качаем клиентом без проверки сертификата.
         findings = item.get("ai_classification") or {}
+        temp_client = None
+        download_client = client
+        if is_trusted_domain(file_url, ctx.settings.trusted_domains):
+            temp_client = make_client(ctx.settings, verify=False)
+            download_client = temp_client
+
         try:
-            with download_attachment(client, file_url, ctx.settings) as downloaded:
+            with download_attachment(download_client, file_url, ctx.settings) as downloaded:
                 result = ingest_file(
                     ctx.settings,
                     fileobj=downloaded.tmp,
@@ -225,7 +284,7 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
                     db_type=str(findings.get("db_type") or "other"),
                     source_url=item.get("url") or downloaded.url,
                     sha256=downloaded.sha256,
-                    institute_id=ctx.institute_map.get(findings.get("institute_number") or 0),
+                    institute_id=ctx.resolve_institute_id(findings),
                     subject_id=ctx.subject_map.get(str(findings.get("canonical_subject") or "")),
                 )
         except (FileTooLarge, UnsupportedAttachment) as exc:
@@ -234,6 +293,9 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Ошибка ингеста элемента %s: %s", item.get("id"), exc)
             continue
+        finally:
+            if temp_client is not None:
+                temp_client.close()
 
         if result and result.get("material_id"):
             repository.mark_item_ingested(int(item["id"]), int(result["material_id"]), "ingested")
@@ -270,6 +332,7 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
         verify_ssl = bool(adapter.config.get("verify_ssl", settings.verify_ssl))
         with make_client(settings, verify=verify_ssl) as client:
             robots = RobotsCache(client, settings.user_agent)
+            ctx.robots = robots
             frontier: deque[tuple[str, int]] = deque()
 
             # Некоторые сайты (institutes.mai.ru) отдают разный контент для `/p` и `/p/`.

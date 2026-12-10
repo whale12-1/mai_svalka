@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   db:
     build:
@@ -106,5 +104,9 @@ volumes:
   pgdata:
   miniodata:
   hf_cache:
+    # Том создан отдельно (см. docs/01_ARCHITECTURE.md §4) и не принадлежит compose-проекту.
+    # `external: true` убирает WARN «volume was not created by compose» и запрещает
+    # случайное удаление кэша моделей через `down -v`.
+    external: true
     # Явное имя: том не зависит от префикса проекта compose.
     name: mai_svalka_hf_cache

@@ -67,6 +67,9 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 | `save_articles` | bool | true | сохранять текстовые страницы в `knowledge_articles` |
 | `min_article_chars` | int | 700 | минимальная длина статьи |
 | `max_files_per_page` | int | 20 | лимит файлов со страницы |
+| `follow_link_regex` | regex | — | обходить только URL, подходящие под шаблон (**по каноническому URL целиком**; стартовые URL проходят всегда). Нужен на больших сайтах: без него `max_pages` сгорает на навигации |
+| `robots_ignore_paths` | list[str] | `[]` | осознанные исключения из `robots.txt` по префиксу пути (по умолчанию пусто) |
+| `keep_trailing_slash` | bool | false | сохранять `/` на конце при канонизации |
 
 ### mai_official (дополнительно)
 | Ключ | Смысл |
@@ -90,12 +93,19 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 
 1. **жёсткие фильтры**: расширение (`.pdf .docx .doc .pptx .ppt .zip .txt .md`),
    размер ≤ `SCRAPER_MAX_FILE_MB` (25), `Content-Type` не HTML;
+   **плюс `robots.txt` для самого файла** (`_file_allowed`): `files.mai.ru` отдаёт
+   `Disallow: /`, поэтому его файлы не скачиваются; исключение — явный
+   `config_json.robots_ignore_paths` (по умолчанию пусто);
 2. **дедуп**: `sha256` + `md5` против `material_files.file_hash` и `scraped_items_queue.file_sha256`;
 3. **ИИ-классификатор** → `is_educational`, `confidence`, `material_type`,
    `canonical_subject`, `course`, `institute_number`;
 4. `moderation_status`:
-   * `approved` — `is_educational && confidence >= 0.75 && material_type != 'другое'`
+   * `approved` — `is_educational && confidence >= порога && material_type != 'другое'`
      → сразу ингест (лимит `SCRAPER_MAX_INGEST_PER_RUN=5` за прогон);
+   * порог по умолчанию `SCRAPER_AUTO_APPROVE_CONFIDENCE=0.75`; для файлов с
+     доверенных доменов (`SCRAPER_TRUSTED_DOMAINS=mai.ru,institutes.mai.ru`) —
+     `SCRAPER_AUTO_APPROVE_CONFIDENCE_OFFICIAL=0.6` (требования `is_educational`
+     и `type != 'другое'` не отменяются);
    * `pending` — на ручное решение;
    * `rejected` — ИИ считает, что это не учебный материал;
 5. Ручные решения: `POST /scraper/moderation/{id}/approve|reject`; одобренные ингестятся
@@ -151,8 +161,10 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 | `SCRAPER_MAX_FILE_MB` | 25 | лимит размера файла |
 | `SCRAPER_MAX_INGEST_PER_RUN` | 5 | лимит ингестов за прогон (защита worker) |
 | `SCRAPER_AUTO_APPROVE_CONFIDENCE` | 0.75 | порог автопубликации |
+| `SCRAPER_TRUSTED_DOMAINS` | `mai.ru,institutes.mai.ru` | официальные домены: пониженный порог авто-одобрения |
+| `SCRAPER_AUTO_APPROVE_CONFIDENCE_OFFICIAL` | 0.6 | порог автопубликации для доверенных доменов |
 | `SCRAPER_TICK_SECONDS` | 60 | период планировщика |
-| `SCRAPER_MIN_REVIEWS` | 3 | минимум отзывов для досье |
+| `SCRAPER_MIN_REVIEWS` | 3 | минимум отзывов для досье (`reprofile --min-reviews` переопределяет) |
 | `SCRAPER_PROFILE_BATCH` | 2 | сколько досье обновлять за тик |
 | `SCRAPER_ALLOW_LOCAL_DOMAINS` | false | разрешить localhost (только selftest) |
 | `ADMIN_API_TOKEN` (backend) | пусто | включает проверку `X-Admin-Token` |
