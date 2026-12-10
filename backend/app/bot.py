@@ -1,18 +1,47 @@
+import asyncio
 import os
 import logging
+from pathlib import Path
+
 import httpx
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command, StateFilter
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    FSInputFile,
+)
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+
+from .services.moderation_view import (
+    callback_data,
+    format_card,
+    moderation_keyboard,
+    parse_callback,
+    subject_keyboard,
+    teacher_keyboard,
+)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 API_URL = "http://backend:8000"
 
+# --- Фаза 3: полуавтоматическая модерация Telegram-материалов ---
+# Куда отправлять карточки (0 = модерация в боте выключена).
+TG_ADMIN_CHAT_ID = int(os.getenv("TG_ADMIN_CHAT_ID") or 0)
+MODERATION_POLL_SECONDS = max(10, int(os.getenv("TG_MODERATION_POLL_SECONDS") or 30))
+MODERATION_BATCH = 5
+# Общий том с tg_collector: файл для карточки берём с диска, а не из Telegram.
+TG_STAGING_DIR = os.getenv("TG_STAGING_DIR", "/staging")
+# Если в окружении задан ADMIN_API_TOKEN — передаём его в админские ручки.
+ADMIN_API_TOKEN = os.getenv("ADMIN_API_TOKEN", "")
+
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+_BACKGROUND_TASKS: list[asyncio.Task] = []
 
 # --- Состояния ---
 class UploadStates(StatesGroup):
@@ -21,10 +50,18 @@ class UploadStates(StatesGroup):
     waiting_for_discipline = State()
     waiting_for_type = State()
 
+
 class FilterStates(StatesGroup):
     waiting_for_discipline = State()
     waiting_for_teacher = State()
     waiting_for_institute = State()
+
+
+class ModerationStates(StatesGroup):
+    """Уточнение предмета/преподавателя для карточки из Telegram."""
+
+    waiting_subject = State()
+    waiting_teacher = State()
 
 FILTER_MAP = {
     "🌐 Все": "all",
@@ -273,6 +310,354 @@ async def cancel_upload(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_text("Загрузка отменена.")
     await callback.message.answer("Вы вернулись в главное меню.", reply_markup=get_main_keyboard())
 
+# --- ФАЗА 3: ПОЛУАВТОМАТИЧЕСКАЯ МОДЕРАЦИЯ TELEGRAM ---------------------------
+
+
+def _admin_headers() -> dict[str, str]:
+    return {"X-Admin-Token": ADMIN_API_TOKEN} if ADMIN_API_TOKEN else {}
+
+
+async def _api_call(method: str, path: str, **kwargs) -> httpx.Response:
+    """Запрос к внутреннему API backend (без прокси: ALL_PROXY в compose)."""
+    async with httpx.AsyncClient(trust_env=False, timeout=20) as client:
+        return await client.request(
+            method, f"{API_URL}{path}", headers=_admin_headers(), **kwargs
+        )
+
+
+def _is_admin(callback: types.CallbackQuery) -> bool:
+    chat = getattr(getattr(callback, "message", None), "chat", None)
+    return bool(TG_ADMIN_CHAT_ID and chat and chat.id == TG_ADMIN_CHAT_ID)
+
+
+def _staging_file(payload: dict | None) -> str | None:
+    """Абсолютный путь файла в общем томе tg_staging (path-traversal запрещён)."""
+    relative = str((payload or {}).get("staging_path") or "")
+    if not relative:
+        return None
+    try:
+        base = Path(TG_STAGING_DIR).resolve()
+        candidate = (base / relative).resolve()
+        candidate.relative_to(base)
+    except (OSError, ValueError):
+        return None
+    return str(candidate) if candidate.is_file() else None
+
+
+def _keyboard(rows: list[list[dict]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=str(btn["text"]), callback_data=str(btn["callback_data"])
+                )
+                for btn in row
+            ]
+            for row in rows
+            if row
+        ]
+    )
+
+
+def _caption(text: str, extra: str = "") -> str:
+    """Лимит подписи Telegram — 1024 символа."""
+    body = f"{extra}\n\n{text}" if extra else text
+    return body[:1020]
+
+
+async def _patch_card(callback: types.CallbackQuery, status_line: str) -> None:
+    """Обновляет карточку: у документа — подпись, у текста — текст."""
+    message = callback.message
+    if message is None:
+        return
+    base = message.caption or message.text or ""
+    text = _caption(base, status_line)
+    try:
+        if message.caption is not None:
+            await message.edit_caption(caption=text, reply_markup=None)
+        else:
+            await message.edit_text(text, reply_markup=None)
+    except Exception as exc:  # noqa: BLE001 — карточка могла быть удалена
+        logging.info("Не удалось обновить карточку %s: %s", message.message_id, exc)
+
+
+async def _suggest_subjects(query: str) -> list[dict]:
+    try:
+        response = await _api_call(
+            "GET", "/directory/subjects", params={"q": query.strip(), "limit": 6}
+        )
+        if response.status_code == 200:
+            return list(response.json() or [])
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Справочник предметов недоступен: %s", exc)
+    return []
+
+
+async def _suggest_teachers(query: str) -> list[dict]:
+    try:
+        response = await _api_call(
+            "GET", "/teachers", params={"q": query.strip(), "page_size": 6}
+        )
+        if response.status_code == 200:
+            return list((response.json() or {}).get("items") or [])
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Справочник преподавателей недоступен: %s", exc)
+    return []
+
+
+async def _resolve(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+    item_id: int,
+    payload: dict,
+) -> None:
+    """Фиксирует решение модератора через POST /scraper/moderation/{id}/resolve."""
+    body = dict(payload)
+    decision = body.pop("decision", "approve")
+    body["decision"] = decision
+    body.setdefault("note", "moderated in bot")
+    try:
+        response = await _api_call("POST", f"/scraper/moderation/{item_id}/resolve", json=body)
+    except Exception as exc:  # noqa: BLE001
+        await state.clear()
+        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        return
+    await state.clear()
+    if response.status_code >= 400:
+        await callback.answer(
+            f"API {response.status_code}: {response.text[:150]}", show_alert=True
+        )
+        return
+
+    data = response.json() if response.content else {}
+    if decision == "approve":
+        status = "✅ Одобрено — материал уйдёт в библиотеку в ближайшем тике"
+    else:
+        status = "❌ Отклонено (в библиотеку не попадёт)"
+    override = ((data.get("ai_classification") or {}).get("manual_override") or {})
+    if override.get("discipline"):
+        status += f"\n📚 Предмет: {override['discipline']}"
+    if override.get("teacher"):
+        status += f"\n👤 Преподаватель: {override['teacher']}"
+    await callback.answer("Готово")
+    await _patch_card(callback, status)
+
+
+async def send_moderation_card(item: dict) -> bool:
+    """Отправляет карточку в TG_ADMIN_CHAT_ID и помечает её как уведомлённую."""
+    item_id = int(item.get("id") or 0)
+    if not item_id:
+        return False
+    text = format_card(item)
+    keyboard = _keyboard(moderation_keyboard(item_id))
+    path = _staging_file(item.get("payload_json"))
+    try:
+        if path:
+            await bot.send_document(
+                TG_ADMIN_CHAT_ID,
+                FSInputFile(path, filename=str(item.get("filename") or "material.bin")),
+                caption=_caption(text),
+                reply_markup=keyboard,
+            )
+        else:
+            await bot.send_message(
+                TG_ADMIN_CHAT_ID,
+                _caption(text, "⚠️ Файл не найден в staging — доступна только карточка"),
+                reply_markup=keyboard,
+            )
+    except Exception as exc:  # noqa: BLE001 — бот не должен падать
+        logging.warning("Не удалось отправить карточку %s: %s", item_id, exc)
+        return False
+
+    try:
+        await _api_call("POST", f"/scraper/moderation/{item_id}/notified")
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Не удалось отметить карточку %s отправленной: %s", item_id, exc)
+    return True
+
+
+async def moderation_poll_once() -> int:
+    """Один проход по очереди: ТОЛЬКО pending (авто-одобренные не спамят в чат)."""
+    if not TG_ADMIN_CHAT_ID:
+        return 0
+    try:
+        response = await _api_call(
+            "GET",
+            "/scraper/moderation",
+            params={
+                "status": "pending",
+                "source_type": "telegram",
+                "notified": "false",
+                "limit": MODERATION_BATCH,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Опрос очереди модерации не удался: %s", exc)
+        return 0
+    if response.status_code != 200:
+        logging.warning("Очередь модерации: HTTP %s", response.status_code)
+        return 0
+
+    sent = 0
+    for item in response.json() or []:
+        if await send_moderation_card(item):
+            sent += 1
+    return sent
+
+
+async def moderation_worker() -> None:
+    if not TG_ADMIN_CHAT_ID:
+        logging.info("Модерация Telegram выключена: TG_ADMIN_CHAT_ID не задан")
+        return
+    logging.info(
+        "Модерация Telegram включена: админ-чат %s, опрос каждые %s c",
+        TG_ADMIN_CHAT_ID,
+        MODERATION_POLL_SECONDS,
+    )
+    while True:
+        try:
+            await moderation_poll_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — цикл не должен умирать
+            logging.exception("Ошибка в цикле модерации")
+        await asyncio.sleep(MODERATION_POLL_SECONDS)
+
+
+async def on_startup() -> None:
+    _BACKGROUND_TASKS.append(asyncio.create_task(moderation_worker()))
+
+
+async def on_shutdown() -> None:
+    for task in _BACKGROUND_TASKS:
+        task.cancel()
+    _BACKGROUND_TASKS.clear()
+
+
+@dp.message(Command("mod"))
+async def cmd_mod(message: types.Message) -> None:
+    """Ручной опрос очереди модерации (только в админ-чате)."""
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        return
+    sent = await moderation_poll_once()
+    await message.answer(f"Отправлено карточек: {sent}")
+
+
+@dp.callback_query(F.data.startswith("tgmod:"))
+async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) -> None:
+    parsed = parse_callback(callback.data or "")
+    if parsed is None:
+        await callback.answer()
+        return
+    if not _is_admin(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    action, item_id, extra = parsed
+
+    if action == "approve":
+        await _resolve(callback, state, item_id, {"decision": "approve"})
+    elif action == "reject":
+        await _resolve(callback, state, item_id, {"decision": "reject"})
+    elif action == "subject":
+        await state.set_state(ModerationStates.waiting_subject)
+        await state.update_data(mod_item_id=item_id, mod_subject_id=None)
+        await callback.answer()
+        if callback.message:
+            await callback.message.answer(
+                "🏷 Отправьте название предмета (можно часть: «матан», «физика»)."
+            )
+    elif action == "subject_set":
+        subject_id = int(extra) if extra.isdigit() else 0
+        await state.update_data(mod_item_id=item_id, mod_subject_id=subject_id)
+        await state.set_state(ModerationStates.waiting_teacher)
+        await callback.answer("Предмет сохранён")
+        if callback.message:
+            await callback.message.answer(
+                "Шаг 2/2: отправьте ФИО преподавателя или нажмите «Без преподавателя».",
+                reply_markup=_keyboard(teacher_keyboard(item_id, [])),
+            )
+    elif action == "teacher":
+        await state.set_state(ModerationStates.waiting_teacher)
+        await state.update_data(mod_item_id=item_id)
+        await callback.answer()
+        if callback.message:
+            await callback.message.answer(
+                "👩‍🏫 Отправьте ФИО преподавателя (достаточно фамилии).",
+                reply_markup=_keyboard(teacher_keyboard(item_id, [])),
+            )
+    elif action == "teacher_set":
+        teacher_id = int(extra) if extra.isdigit() else 0
+        data = await state.get_data()
+        payload: dict = {"decision": "approve", "teacher_id": teacher_id}
+        if data.get("mod_subject_id"):
+            payload["subject_id"] = int(data["mod_subject_id"])
+        await _resolve(callback, state, item_id, payload)
+    elif action == "skip_teacher":
+        data = await state.get_data()
+        payload = {"decision": "approve"}
+        if data.get("mod_subject_id"):
+            payload["subject_id"] = int(data["mod_subject_id"])
+        await _resolve(callback, state, item_id, payload)
+    elif action == "cancel":
+        await state.clear()
+        await callback.answer("Отменено")
+    else:
+        await callback.answer()
+
+
+@dp.message(ModerationStates.waiting_subject, F.text)
+async def moderation_subject_text(message: types.Message, state: FSMContext) -> None:
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        return
+    data = await state.get_data()
+    item_id = int(data.get("mod_item_id") or 0)
+    query = (message.text or "").strip()
+    if not item_id:
+        await state.clear()
+        return
+    if len(query) < 2:
+        await message.answer("Слишком короткий запрос — пришлите название предмета.")
+        return
+
+    subjects = await _suggest_subjects(query)
+    if not subjects:
+        await message.answer(
+            "Предмет не найден в справочнике. Уточните запрос или одобрьте без предмета.",
+            reply_markup=_keyboard(subject_keyboard(item_id, [])),
+        )
+        return
+    await message.answer(
+        "Выберите предмет:", reply_markup=_keyboard(subject_keyboard(item_id, subjects))
+    )
+
+
+@dp.message(ModerationStates.waiting_teacher, F.text)
+async def moderation_teacher_text(message: types.Message, state: FSMContext) -> None:
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        return
+    data = await state.get_data()
+    item_id = int(data.get("mod_item_id") or 0)
+    query = (message.text or "").strip()
+    if not item_id:
+        await state.clear()
+        return
+
+    teachers = await _suggest_teachers(query) if query else []
+    if not teachers:
+        await message.answer(
+            "Преподаватель не найден. Можно одобрить без него или уточнить фамилию.",
+            reply_markup=_keyboard(teacher_keyboard(item_id, [])),
+        )
+        return
+    await message.answer(
+        "Выберите преподавателя:",
+        reply_markup=_keyboard(teacher_keyboard(item_id, teachers)),
+    )
+
+
 if __name__ == "__main__":
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
     logging.info("Бот запущен...")
     dp.run_polling(bot)

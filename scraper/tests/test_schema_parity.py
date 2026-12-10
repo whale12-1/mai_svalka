@@ -114,3 +114,70 @@ def test_teachers_aliases_is_jsonb_not_null():
     assert row[0] == "jsonb"
     assert row[1] == "NO"
     assert row[2] is not None and "[]" in row[2]
+
+
+def test_telegram_sources_schema():
+    """Фаза 3: поля Telegram-источника в web_sources + журнал telegram_messages."""
+    expected_sources = {
+        "chat_ref",
+        "tg_chat_id",
+        "default_institute_id",
+        "default_subject_id",
+        "last_message_id",
+        "history_limit",
+        "last_sync_at",
+    }
+    expected_messages = {
+        "source_id",
+        "chat_id",
+        "message_id",
+        "grouped_id",
+        "kind",
+        "status",
+        "reason",
+        "file_sha256",
+        "file_size",
+        "queue_item_id",
+        "processed_at",
+    }
+
+    with session() as db:
+        source_columns = {
+            row[0]
+            for row in db.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'web_sources'"
+                )
+            ).all()
+        }
+        queue_columns = {
+            row[0]
+            for row in db.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'scraped_items_queue'"
+                )
+            ).all()
+        }
+        message_columns = {
+            row[0]
+            for row in db.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'telegram_messages'"
+                )
+            ).all()
+        }
+        unique_indexes = set(
+            db.execute(
+                text("SELECT indexname FROM pg_indexes WHERE tablename = 'telegram_messages'")
+            )
+            .scalars()
+            .all()
+        )
+
+    assert expected_sources <= source_columns, expected_sources - source_columns
+    assert "notified_at" in queue_columns, "нет scraped_items_queue.notified_at (анти-спам)"
+    assert expected_messages <= message_columns, expected_messages - message_columns
+    assert "uq_tg_message" in unique_indexes, "нет уникальности (chat_id, message_id)"

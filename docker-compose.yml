@@ -68,9 +68,13 @@ services:
         - backend
       volumes:
         - ./backend:/app
+        # Общий том с tg_collector: бот отправляет карточку модерации файлом с диска.
+        - tg_staging:/staging
       environment:
         # Используем SOCKS5 прокси (рекомендуется для Telegram)
         - ALL_PROXY=socks5://host.docker.internal:10808
+        # Общий staging-каталог Telegram-сборщика (Фаза 3).
+        - TG_STAGING_DIR=/staging
         # Если SOCKS5 не работает, попробуй HTTP:
         # - HTTP_PROXY=http://host.docker.internal:10809
         # - HTTPS_PROXY=http://host.docker.internal:10809
@@ -90,9 +94,35 @@ services:
       - "9100:9100"
     volumes:
       - ./scraper:/app
+      # До-ингест одобренных Telegram-элементов из общего staging-тома.
+      - tg_staging:/staging
     environment:
       - SCRAPER_HEALTH_PORT=9100
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
+      - TG_STAGING_DIR=/staging
+
+  # Фаза 3: лёгкий сборщик Telegram (Telethon, read-only). Один процесс на сессию.
+  # Не стартует без явного профиля: `docker compose --profile tg up -d tg_collector`.
+  # Пока TG_* не заполнены, сервис пишет понятную причину и ждёт (wait-mode).
+  tg_collector:
+    build: ./scraper
+    env_file: .env
+    command: python -m scraper tg listen
+    depends_on:
+      - db
+      - backend
+    restart: unless-stopped
+    # Жёсткий лимит RAM по ТЗ: 256–384 МБ (без torch/transformers).
+    mem_limit: 384m
+    profiles: ["tg"]
+    volumes:
+      - ./scraper:/app
+      - tg_staging:/staging
+    environment:
+      - TG_STAGING_DIR=/staging
+      - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
+      # Прокси для Telegram (тот же приём, что у bot). Раскомментируйте при блокировке:
+      # - TG_PROXY=socks5://host.docker.internal:10808
 
 # ПРИМЕЧАНИЕ ПРО КЭШ HUGGINGFACE:
 # backend и worker используют ОДИН named volume `hf_cache` (mai_svalka_hf_cache),
@@ -103,6 +133,8 @@ services:
 volumes:
   pgdata:
   miniodata:
+  # Общий staging Telegram-файлов: tg_collector пишет, bot и scraper читают.
+  tg_staging:
   hf_cache:
     # Том создан отдельно (см. docs/01_ARCHITECTURE.md §4) и не принадлежит compose-проекту.
     # `external: true` убирает WARN «volume was not created by compose» и запрещает

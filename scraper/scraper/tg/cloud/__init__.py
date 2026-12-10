@@ -1,0 +1,74 @@
+"""Публичные облачные ссылки из текстов постов: Яндекс.Диск, Google Диск, GitHub.
+
+Единая точка входа для сборщика:
+
+* `resolve(client, link, gh_token=...)` — публичная ссылка → прямые ссылки на файлы;
+* `download(client, cloud_file, dest_dir, ...)` — потоковое скачивание с лимитом;
+* `download_link(...)` — resolve + download за один вызов (для pipeline).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+
+from ...logging_setup import get_logger
+from . import gdrive, github, stream, yandex
+from .base import CloudFile, DownloadedCloud
+from .detect import HOST_GDRIVE, HOST_GITHUB, HOST_YANDEX, CloudLink, classify_cloud_url, detect_cloud_links
+
+logger = get_logger("tg.cloud")
+
+MAX_FILES_PER_LINK = 3
+
+
+def resolve(
+    client: httpx.Client,
+    link: CloudLink,
+    *,
+    gh_token: str = "",
+    limit: int = MAX_FILES_PER_LINK,
+) -> list[CloudFile]:
+    """Публичная ссылка → список прямых ссылок (файл или несколько файлов папки)."""
+    if link.host == HOST_YANDEX:
+        return yandex.resolve(client, link, limit=limit)
+    if link.host == HOST_GDRIVE:
+        return gdrive.resolve(client, link)
+    if link.host == HOST_GITHUB:
+        return github.resolve(client, link, token=gh_token)
+    return []
+
+
+def download(
+    client: httpx.Client,
+    cloud_file: CloudFile,
+    dest_dir: Path,
+    *,
+    max_bytes: int,
+    allowed_ext: tuple[str, ...] | list[str],
+) -> DownloadedCloud:
+    if cloud_file.host == HOST_GDRIVE:
+        return gdrive.download(
+            client, cloud_file, dest_dir, max_bytes=max_bytes, allowed_ext=allowed_ext
+        )
+    return stream.download(
+        client,
+        cloud_file.url,
+        dest_dir,
+        max_bytes=max_bytes,
+        allowed_ext=allowed_ext,
+        headers=cloud_file.headers or None,
+        filename_hint=cloud_file.filename_hint,
+    )
+
+
+__all__ = [
+    "CloudFile",
+    "CloudLink",
+    "DownloadedCloud",
+    "classify_cloud_url",
+    "detect_cloud_links",
+    "download",
+    "resolve",
+    "stream",
+]

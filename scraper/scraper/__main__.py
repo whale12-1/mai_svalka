@@ -1,7 +1,8 @@
-"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest."""
+"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg."""
 from __future__ import annotations
 
 import argparse
+import asyncio
 import dataclasses
 import json
 import threading
@@ -22,6 +23,9 @@ logger = get_logger("cli")
 SOURCE_FIELDS = (
     "name", "base_url", "source_type", "adapter_name", "crawl_interval_hours",
     "max_pages", "allowed_domains", "config_json", "is_active",
+    # Фаза 3: поля Telegram-источника (для seed/telegram_sources.yaml).
+    "chat_ref", "tg_chat_id", "default_institute_id", "default_subject_id",
+    "last_message_id", "history_limit",
 )
 
 
@@ -58,7 +62,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 1
         sources = [source]
     elif args.all:
-        sources = [item for item in repository.list_sources() if item.get("is_active")]
+        # Telegram-источники обслуживает tg_collector (Telethon), а не HTTP-краулер.
+        sources = repository.list_crawlable_sources()
     else:
         print("Укажите --source ID или --all")
         return 1
@@ -252,6 +257,77 @@ def cmd_scheduler(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tg(args: argparse.Namespace) -> int:
+    """Telegram-сборщик: login | sync | listen | probe (Фаза 3)."""
+    settings = get_settings()
+    action = getattr(args, "tg_command", "")
+
+    if action == "login":
+        from .tg.telethon import interactive_login
+
+        try:
+            asyncio.run(interactive_login(settings))
+        except Exception as exc:  # noqa: BLE001 — подсказка пользователю важнее трейсбека
+            print(f"Авторизация не удалась: {type(exc).__name__}: {exc}")
+            print("Проверьте TG_API_ID/TG_API_HASH и (при необходимости) TG_PROXY.")
+            return 1
+        return 0
+
+    if action == "probe":
+        from .tg.collector import probe
+
+        source_id = int(args.source) if getattr(args, "source", None) else None
+        try:
+            report = asyncio.run(probe(settings, source_id=source_id))
+        except Exception as exc:  # noqa: BLE001 — отчёт вместо трейсбека
+            report = {
+                "ready": settings.tg_ready,
+                "problems": settings.tg_config_problems(),
+                "sources": [],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        if not report.get("ready"):
+            print()
+            print("Режим ожидания: сборщик не запустится, пока не заполнены ключи.")
+            print("Инструкция — docs/04_SCRAPER_SPEC.md, шаблон — .env.example.")
+        return 0
+
+    if not settings.tg_ready:
+        problems = settings.tg_config_problems()
+        print("Telegram-сборщик не настроен:")
+        for problem in problems:
+            print(f"  - {problem}")
+        if action == "listen":
+            # Сервис не должен падать: ждём настройки (перезапуск подхватит их).
+            from .tg.collector import wait_mode
+
+            return wait_mode(settings)
+        return 0
+
+    if action == "listen":
+        from .tg.collector import listen
+
+        asyncio.run(listen(settings))
+        return 0
+
+    if action == "sync":
+        from .tg.collector import sync_all
+
+        limit = int(args.limit) if getattr(args, "limit", 0) else None
+        source_id = int(args.source) if getattr(args, "source", None) else None
+        results = asyncio.run(sync_all(settings, limit=limit, source_id=source_id))
+        if not results:
+            print("Нечего синхронизировать: нет активных Telegram-источников")
+            return 0
+        for item in results:
+            print(json.dumps(item, ensure_ascii=False))
+        return 0
+
+    print("Неизвестная команда tg. Доступно: login | sync | listen | probe")
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="scraper", description="Сбор знаний МАИ")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -287,6 +363,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")
     p_self.add_argument("--port", type=int, default=8123)
     p_self.set_defaults(func=cmd_selftest)
+
+    # --- Фаза 3: Telegram-сборщик ---------------------------------------
+    p_tg = sub.add_parser("tg", help="Telegram-сборщик (Telethon, read-only)")
+    tg_sub = p_tg.add_subparsers(dest="tg_command", required=True)
+
+    tg_sub.add_parser(
+        "login", help="интерактивная авторизация → печатает TG_SESSION_STRING"
+    ).set_defaults(func=cmd_tg)
+
+    p_tg_sync = tg_sub.add_parser("sync", help="разовый проход по истории чата")
+    p_tg_sync.add_argument("--source", default=None, help="id источника (web_sources.id)")
+    p_tg_sync.add_argument(
+        "--limit", type=int, default=0, help="сколько последних сообщений взять"
+    )
+    p_tg_sync.set_defaults(func=cmd_tg)
+
+    tg_sub.add_parser("listen", help="слушать новые сообщения (сервис tg_collector)").set_defaults(
+        func=cmd_tg
+    )
+
+    p_tg_probe = tg_sub.add_parser("probe", help="проверка настроек и резолв чатов")
+    p_tg_probe.add_argument("--source", default=None, help="id источника (опционально)")
+    p_tg_probe.set_defaults(func=cmd_tg)
 
     return parser
 

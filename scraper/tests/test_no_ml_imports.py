@@ -10,6 +10,17 @@ def test_no_ml_imports_after_loading_modules():
     import scraper.ai.client  # noqa: F401
     import scraper.adapters  # noqa: F401
     import scraper.pipeline.materials  # noqa: F401
+    # Фаза 3: Telegram-сборщик (типы/фильтры/альбомы/PDF/облака/конвейер)
+    import scraper.pipeline.staged  # noqa: F401
+    import scraper.tg.albums  # noqa: F401
+    import scraper.tg.cloud  # noqa: F401
+    import scraper.tg.decision  # noqa: F401
+    import scraper.tg.filters  # noqa: F401
+    import scraper.tg.limiter  # noqa: F401
+    import scraper.tg.merge  # noqa: F401
+    import scraper.tg.pipeline  # noqa: F401
+    import scraper.tg.staging  # noqa: F401
+    import scraper.tg.types  # noqa: F401
 
     loaded = {name.split(".")[0] for name in sys.modules}
     forbidden_loaded = sorted(set(FORBIDDEN) & loaded)

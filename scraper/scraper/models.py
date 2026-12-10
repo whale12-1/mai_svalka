@@ -5,6 +5,7 @@
 Parity-тест (tests/test_schema_parity.py) проверяет, что колонки существуют в БД.
 """
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     Date,
@@ -96,6 +97,14 @@ web_sources = Table(
     Column("run_requested_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True)),
     Column("updated_at", DateTime(timezone=True)),
+    # --- Фаза 3: Telegram-источник (миграция telegram_sources_and_moderation) ---
+    Column("chat_ref", String(300)),
+    Column("tg_chat_id", BigInteger),
+    Column("default_institute_id", Integer),
+    Column("default_subject_id", Integer),
+    Column("last_message_id", BigInteger),
+    Column("history_limit", Integer),
+    Column("last_sync_at", DateTime(timezone=True)),
 )
 
 crawl_runs = Table(
@@ -150,8 +159,32 @@ scraped_items_queue = Table(
     Column("moderation_note", Text),
     Column("material_id", Integer),
     Column("reviewed_at", DateTime(timezone=True)),
+    # Фаза 3: когда бот отправил карточку в админ-чат (анти-спам при бэкфилле).
+    Column("notified_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True)),
     Column("updated_at", DateTime(timezone=True)),
+)
+
+# Фаза 3: идемпотентность сообщений Telegram — один и тот же пост из 3 чатов
+# не должен превращаться в 3 карточки модерации.
+telegram_messages = Table(
+    "telegram_messages",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer),
+    Column("chat_id", BigInteger),
+    Column("message_id", BigInteger),
+    Column("grouped_id", BigInteger),
+    Column("message_date", DateTime(timezone=True)),
+    # document|album|cloud|text|other
+    Column("kind", String(20)),
+    # queued|duplicate|skipped|rejected|ingested|failed
+    Column("status", String(20)),
+    Column("reason", String(200)),
+    Column("file_sha256", String(64)),
+    Column("file_size", Integer),
+    Column("queue_item_id", Integer),
+    Column("processed_at", DateTime(timezone=True)),
 )
 
 knowledge_articles = Table(

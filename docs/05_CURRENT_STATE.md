@@ -1,24 +1,48 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
 Дата снимка: **2026-12-10** (ветка `feature/scraper`, коммиты не делались).
-Применены: миграция **`b7d1f4c2a9e3`** (дерево знаний + прозвища), **Фаза 2.5** (боевой сбор знаний МАИ)
-и **Фаза 2.6** — кафедра 313, реальные PDF-материалы МАИ, масштабирование mai-sten, `reprofile`.
+Применены: миграция **`b7d1f4c2a9e3`** (дерево знаний + прозвища), **Фаза 2.5** (боевой сбор знаний МАИ),
+**Фаза 2.6** — кафедра 313, реальные PDF-материалы МАИ, масштабирование mai-sten, `reprofile`
+и **Фаза 3** — автосбор из Telegram (Telethon + полуавтоматическая модерация в боте),
+миграция **`c4e7a91b2d38`** (`alembic current` → `c4e7a91b2d38 (head)`).
+
+## 0. Фаза 3 — что сделано и чем проверено
+
+| Проверка | Результат |
+|---|---|
+| `python -m pytest tests -q` (scraper) | **171 passed** (было 86; +85 тестов Фазы 3, все офлайн — `TG_API_ID` не нужен) |
+| `python -m tests.test_moderation_view` (backend) | **OK** (8 проверок: callback ≤64 байт, клавиатуры, карточка, `manual_override`, битый payload) |
+| `python -m tests.test_chunk_filters` | **OK** (4 проверки, в т.ч. «нет ML-импортов») |
+| `python -m tests.test_material_resolve` | **OK** (резолв по ФИО и прозвищу, временный преподаватель удалён) |
+| `python -m tests.test_teacher_detect` | **OK** (падежи, прозвища, однофамильцы) |
+| `python -m scraper tg probe` (без ключей) | `ready: false`, 5 понятных `problems`, «Режим ожидания», **exit 0** (не падает) |
+| `tg_collector` в wait-mode | лог «Telegram-сборщик ждёт настройки: …», **50.9 MiB / 384 MiB** |
+| `/openapi.json` | добавлены `/scraper/moderation/{item_id}/resolve` и `/scraper/moderation/{item_id}/notified`; `/scraper/moderation` принимает `source_type` и `notified` |
+| Детерминированность PDF-альбомов | два прогона с паузой 1.1 с → **одинаковый sha256** (ключ к кросс-чатовому дедупу) |
+| `docker stats --no-stream` | `scraper` **50 MiB** / 512 MiB, `bot` 157 MiB, `tg_collector` 51 MiB / 384 MiB, `worker` не пересоздавался |
+
+**Порядок обновления контейнеров (Фаза 3).** `alembic upgrade head` →
+`docker compose restart backend` → `docker compose build scraper` →
+`docker compose up -d scraper bot` (подключение тома `tg_staging`).
+`worker` и том `hf_cache` **не** пересоздавались, `docker compose down` не выполнялся.
 
 ## 1. Контейнеры (`docker stats --no-stream`)
 
 | Сервис | Статус | RAM (факт) |
 |---|---|---|
-| `db` | Up | 142 MiB |
-| `redis` | Up | 11 MiB |
-| `minio` | Up | 130 MiB |
-| `backend` | Up (`/health` → `{"ok":true}`) | 1.95 GiB (модели в памяти) |
-| `worker` | Up, идёт индексация PDF | 2.73 GiB |
-| `frontend` | Up (HTTP 200) | 93 MiB |
-| `bot` | Up | 161 MiB |
-| **`scraper`** | **Up** (планировщик) | **96 MiB** (limit 512 MiB) |
+| `db` | Up | 109 MiB |
+| `redis` | Up | 13 MiB |
+| `minio` | Up | 143 MiB |
+| `backend` | Up (`/health` → `{"ok":true}`), перезапущен после миграции | 486 MiB (модели догружаются) |
+| `worker` | Up, **не пересоздавался** | 2.43 GiB |
+| `frontend` | Up (HTTP 200) | 99 MiB |
+| `bot` | Up (пересоздан: том `/staging`, модерация) | 157 MiB |
+| **`scraper`** | **Up** (планировщик + до-ингест из staging) | **50 MiB** (limit 512 MiB) |
+| `tg_collector` | **остановлен** (`profiles: ["tg"]`); в wait-mode | **51 MiB** (limit 384 MiB) |
 
-Итого ~5.3 GiB из 7.6 GiB. Кэш HuggingFace — во внешнем томе `mai_svalka_hf_cache`
+Кэш HuggingFace — во внешнем томе `mai_svalka_hf_cache`
 (`hf_cache: external: true` в compose, `docker compose down -v` запрещён).
+Новый том `tg_staging` (общий для `tg_collector`, `scraper`, `bot`) — обычный, не `external`.
 
 ## 2. БД (фактические данные)
 
@@ -151,3 +175,25 @@
 6. UI дерева знаний и досье на фронтенде (`/tree/*` уже отдаёт готовые данные).
 7. ГИБРИД: при росте библиотеки — GIN на `teachers.aliases`, индексы `(teacher_id, created_at DESC)`,
    пересмотр размера чанков (600 символов даёт 500–900 чанков на пособие).
+
+### Фаза 3 — что осталось включить руками
+
+1. **Ключи Telegram**: заполнить в локальном `.env` `TG_API_ID`, `TG_API_HASH`,
+   `TG_SESSION_STRING` (`docker compose exec scraper python -m scraper tg login`) и
+   `TG_ADMIN_CHAT_ID`; затем `TG_COLLECTOR_ENABLED=true` и
+   `docker compose --profile tg up -d tg_collector`. До этого сервис в wait-mode
+   (~51 МБ) и ничего не делает — это ожидаемое поведение, а не ошибка.
+   При блокировке Telegram — раскомментировать `TG_PROXY=socks5://host.docker.internal:10808`
+   (тот же прокси, что у `bot`).
+2. **Источники**: `python -m scraper seed --file seed/telegram_sources.yaml`
+   (шаблон `is_active: false`), затем включить нужные каналы и `python -m scraper tg probe`
+   для проверки резолва.
+3. **Живая проверка антибана** возможна только с реальной сессией: смотреть
+   `docker compose logs tg_collector` на `FloodWait` и `telegram_messages.reason`.
+4. **Приватные чаты** (`t.me/+hash`) осознанно не поддерживаются: сборщик не вступает
+   по инвайтам (политика read-only). Для закрытых чатов нужен аккаунт, который уже
+   состоит в них, и numeric `chat_id` в `chat_ref`.
+5. **OCR/чанки Telegram-материалов**: `.doc/.docx/.zip` попадают в библиотеку
+   (`material_files`), но чанков не дают — нужен DOCX-парсер (см. п. 3 выше).
+6. **Уведомление об авто-одобренных** намеренно не отправляется (анти-спам при бэкфилле);
+   если нужен отчёт, добавлять отдельную команду бота, а не карточку на каждый файл.

@@ -119,18 +119,32 @@ class SourceOut(BaseModel):
     last_error: str | None = None
     run_requested_at: datetime | None = None
     created_at: datetime | None = None
+    # --- Фаза 3: Telegram-источник ---
+    chat_ref: str | None = None
+    tg_chat_id: int | None = None
+    default_institute_id: int | None = None
+    default_subject_id: int | None = None
+    last_message_id: int | None = None
+    history_limit: int | None = None
+    last_sync_at: datetime | None = None
 
 
 class SourceCreateIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=200)
     base_url: str = Field(..., min_length=5, max_length=600)
-    source_type: Literal["official_mai", "department", "teacher_reviews", "edu_archive", "wiki_guide"]
-    adapter_name: Literal["universal", "mai_official", "teacher_reviews"] = "universal"
+    source_type: Literal[
+        "official_mai", "department", "teacher_reviews", "edu_archive", "wiki_guide", "telegram"
+    ]
+    adapter_name: Literal["universal", "mai_official", "teacher_reviews", "telethon"] = "universal"
     crawl_interval_hours: int = Field(default=168, ge=1, le=24 * 365)
     max_pages: int = Field(default=50, ge=1, le=5000)
     allowed_domains: list[str] = Field(default_factory=list)
     config_json: dict = Field(default_factory=dict)
     is_active: bool = True
+    chat_ref: str | None = Field(default=None, max_length=300)
+    default_institute_id: int | None = None
+    default_subject_id: int | None = None
+    history_limit: int = Field(default=100, ge=1, le=5000)
 
 
 class SourceUpdateIn(BaseModel):
@@ -143,6 +157,10 @@ class SourceUpdateIn(BaseModel):
     allowed_domains: list[str] | None = None
     config_json: dict | None = None
     is_active: bool | None = None
+    chat_ref: str | None = None
+    default_institute_id: int | None = None
+    default_subject_id: int | None = None
+    history_limit: int | None = Field(default=None, ge=1, le=5000)
 
 
 class RunOut(BaseModel):
@@ -177,12 +195,34 @@ class QueueItemOut(BaseModel):
     ai_classification: dict | None = None
     ai_confidence: float | None = None
     moderation_status: str
+    moderation_note: str | None = None
+    payload_json: dict | None = None
     material_id: int | None = None
+    reviewed_at: datetime | None = None
+    # Фаза 3: отправлена ли карточка в TG_ADMIN_CHAT_ID (анти-спам).
+    notified_at: datetime | None = None
     created_at: datetime | None = None
+    # Заполняются join-ом с web_sources.
+    source_name: str | None = None
+    source_type: str | None = None
 
 
 class ModerationDecisionIn(BaseModel):
     note: str | None = None
+
+
+class ModerationResolveIn(ModerationDecisionIn):
+    """Решение модератора из бота: approve/reject + необязательные уточнения."""
+
+    decision: Literal["approve", "reject"]
+    subject_id: int | None = None
+    teacher_id: int | None = None
+    institute_id: int | None = None
+    discipline: str | None = Field(default=None, max_length=200)
+    teacher: str | None = Field(default=None, max_length=200)
+    title: str | None = Field(default=None, max_length=300)
+    # Тип материала в терминах дерева знаний (lecture/lab/test/exam/report/homework/coursework/other).
+    material_type: str | None = Field(default=None, max_length=30)
 
 
 # --- Дерево знаний: Институт → Предмет → Преподаватель → Категории материалов ---

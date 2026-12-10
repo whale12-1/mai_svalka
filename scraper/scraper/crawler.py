@@ -308,6 +308,14 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
 
 def run_source(settings: Settings, source: dict[str, Any], trigger: str = "schedule") -> RunStats:
     """Полный обход одного источника с записью в crawl_runs/crawled_pages."""
+    if str(source.get("source_type") or "") == "telegram":
+        # Фаза 3: Telegram-каналы обслуживает tg_collector (Telethon), а не HTTP-краулер.
+        logger.warning(
+            "Источник %s — telegram: HTTP-обход запрещён, используйте tg_collector",
+            source.get("id"),
+        )
+        return RunStats()
+
     source_id = int(source["id"])
     run_id = repository.create_run(source_id, trigger)
     ctx = CrawlContext(settings, source, run_id)

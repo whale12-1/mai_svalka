@@ -7,6 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -154,13 +155,20 @@ class TeacherReview(Base):
 
 
 class WebSource(Base):
-    """Реестр сайтов-источников для парсера."""
+    """Реестр источников для парсера (сайты и Telegram-каналы)."""
 
     __tablename__ = "web_sources"
     __table_args__ = (
         Index("ix_sources_active", "is_active"),
         Index("ix_sources_type", "source_type"),
         Index("ix_sources_due", "is_active", "last_crawled_at"),
+        # Один и тот же Telegram-чат нельзя завести дважды (после resolve username → id).
+        Index(
+            "uq_sources_tg_chat",
+            "tg_chat_id",
+            unique=True,
+            postgresql_where=text("tg_chat_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -178,6 +186,24 @@ class WebSource(Base):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Ручной запуск из API без брокера: scheduler видит метку и запускает источник.
     run_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # --- Фаза 3: Telegram-источник (source_type='telegram') ---
+    # `@username`, ссылка t.me/... или numeric chat_id в виде строки.
+    chat_ref: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # Резолвнутый numeric id (уникален, защищает от дублей @username/ссылка).
+    tg_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Приоритетные подсказки дерева знаний для всех материалов канала.
+    default_institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    default_subject_id: Mapped[int | None] = mapped_column(
+        ForeignKey("subjects.id", ondelete="SET NULL"), nullable=True
+    )
+    # Курсор прочитанного: id последнего обработанного сообщения.
+    last_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    history_limit: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -234,6 +260,13 @@ class ScrapedItem(Base):
     __table_args__ = (
         Index("ix_queue_status", "moderation_status", "created_at"),
         Index("ix_queue_source", "source_id"),
+        # Фаза 3: бот выбирает только pending-карточки Telegram, которые ещё не отправлял.
+        Index(
+            "ix_queue_pending_notified",
+            "moderation_status",
+            "created_at",
+            postgresql_where=text("moderation_status = 'pending'"),
+        ),
         Index(
             "uq_queue_sha",
             "file_sha256",
@@ -269,9 +302,47 @@ class ScrapedItem(Base):
         ForeignKey("materials.id", ondelete="SET NULL"), nullable=True
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Фаза 3: когда бот отправил карточку в TG_ADMIN_CHAT_ID (анти-спам при бэкфилле).
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TelegramMessage(Base):
+    """Идемпотентность сообщений Telegram: (chat_id, message_id) обрабатывается один раз.
+
+    Также аудит: почему сообщение пропущено (видео/стикер/размер/дубль) и в какую
+    строку очереди модерации оно попало.
+    """
+
+    __tablename__ = "telegram_messages"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "message_id", name="uq_tg_message"),
+        Index("ix_tg_messages_source", "source_id", "message_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[int] = mapped_column(
+        ForeignKey("web_sources.id", ondelete="CASCADE"), nullable=False
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    grouped_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    message_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # document|album|cloud|text|other
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    # queued|duplicate|skipped|rejected|ingested|failed
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    queue_item_id: Mapped[int | None] = mapped_column(
+        ForeignKey("scraped_items_queue.id", ondelete="SET NULL"), nullable=True
+    )
+    processed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
     )
 
 

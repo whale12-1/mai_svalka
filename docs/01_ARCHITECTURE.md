@@ -12,13 +12,19 @@
 | `frontend` | node:20-alpine | 5173 | ~130 MiB | React 18 + Vite 5 |
 | `bot` | `backend/Dockerfile` | — | ~160 MiB | aiogram 3, ходит в `http://backend:8000` |
 | `scraper` | `scraper/Dockerfile` (python:3.12-slim, без ML) | 9100 | **~90–150 MiB** | веб-парсинг, ИИ-классификация, досье преподавателей |
+| `tg_collector` | `scraper/Dockerfile` (тот же образ) | — | **~50 MiB** (limit 384 MiB, `profiles: ["tg"]`) | Telegram-сборщик (Telethon, read-only) + до-ингест одобренного из `/staging` |
 
 `backend` и `worker` используют **общий named volume `hf_cache`** (`mai_svalka_hf_cache`),
 смонтированный в `/root/.cache/huggingface` (~2.1 ГБ моделей). Кэш переживает пересоздание
 контейнеров, `docker compose up -d` и правку `.env` — повторного скачивания нет.
 
 Бюджет памяти WSL в этой среде: **7.6 GiB** на все контейнеры.
-`scraper` имеет `mem_limit: 512m` как предохранитель.
+`scraper` имеет `mem_limit: 512m` как предохранитель, `tg_collector` — `mem_limit: 384m`
+(Фаза 3: Telethon + Pillow + img2pdf, без torch; фактически ~50 МБ в wait-mode).
+
+Общий named volume **`tg_staging`** монтируется в `/staging` у `tg_collector`, `scraper` и
+`bot`: юзербот скачивает файл **один раз**, бот отправляет его карточкой админу, а
+`scraper` ингестит с диска — повторных запросов в Telegram нет (антибан).
 
 ## 2. Потоки данных
 
@@ -104,7 +110,34 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
   `parse_llm_json` + Pydantic-валидацию (как и раньше).
 * Ключ хранится **только** в локальном `.env` (`DEEPSEEK_API_KEY`); в `.env.example` — пустой шаблон.
 
+### 2.6 Сбор материалов из Telegram (Фаза 3)
+
+`tg_collector` (Telethon, StringSession, read-only, паузы 2–5 с) →
+`get_messages` по `web_sources.source_type='telegram'` → фильтры (видео/стикеры/размер/расширение)
+→ скачивание **один раз** в общий том `/staging` (документ; фото-альбом → многостраничный PDF
+через Pillow+img2pdf; публичные ссылки Яндекс.Диска / Google Диска / GitHub) →
+дедуп `telegram_messages (chat_id, message_id)` + sha256 (`material_files`, `scraped_items_queue`)
+→ ИИ-классификатор (+подсказки канала `default_subject_id/institute_id`)
+→ пороги: `rejected` (мусор, без уведомления) / `approved` (ingest сразу) / `pending`.
+
+Далее `pending`:
+
+1. `bot` (aiogram, фоновая задача) → `GET /scraper/moderation?status=pending&source_type=telegram&notified=false`
+   → карточка с файлом из `/staging` в `TG_ADMIN_CHAT_ID` + inline-кнопки
+   (`✅ Одобрить`, `🏷 Уточнить предмет`, `👩‍🏫 Уточнить преподавателя`, `❌ Отклонить`);
+2. решение → `POST /scraper/moderation/{id}/resolve` → `ai_classification.manual_override`
+   + `moderation_status`;
+3. `scraper` на каждом тике (`pipeline/staged.py`) ингестит одобренное из `/staging`
+   → `POST /internal/ingest/material` → MinIO + Celery → `document_chunks`;
+4. авто-одобренные материалы **не** попадают в админ-чат (анти-спам при бэкфилле),
+   staging-файл удаляется после успешного ингеста, LRU-очистка — по `TG_STAGING_MAX_MB`.
+
+Веб-планировщик Telegram-источники не обслуживает: `repository.due_sources()` содержит
+`source_type <> 'telegram'`, а `crawler.run_source()` отказывается их обходить
+(регрессия закрыта тестом `tests/test_tg_scheduler_isolation.py`).
+
 ## 3. Схема БД (расширение scraper)
+
 
 Новые таблицы: `institutes`, `departments`, `subjects`, `teachers`, `teacher_reviews`,
 `web_sources`, `crawl_runs`, `crawled_pages`, `scraped_items_queue`, `knowledge_articles`.
@@ -117,6 +150,15 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 * `teachers.aliases JSONB NOT NULL DEFAULT '[]'` — студенческие прозвища («чеча»);
 * допустимые `materials.type`: `lecture|lab|test|exam|report|homework|coursework|other`
   (CHECK не вводим ради обратной совместимости — набор зафиксирован комментарием колонки).
+
+Фаза 3 (миграция `c4e7a91b2d38_telegram_sources_and_moderation.py`):
+* `web_sources` — поля Telegram-источника: `chat_ref`, `tg_chat_id` (частичный unique
+  `uq_sources_tg_chat`), `default_institute_id`/`default_subject_id` (FK `ON DELETE SET NULL`),
+  `last_message_id` (курсор, BIGINT), `history_limit=100`, `last_sync_at`;
+* `scraped_items_queue.notified_at` + частичный индекс `ix_queue_pending_notified`
+  (бот отправляет карточку один раз и только для `pending`);
+* новая `telegram_messages` — идемпотентность `(chat_id, message_id)` (`uq_tg_message`),
+  аудит пропусков (`kind`, `status`, `reason`), `queue_item_id`, `ix_tg_messages_source`.
 
 Ключевые индексы:
 * `ix_teachers_surname` (btree) — точный поиск фамилии;

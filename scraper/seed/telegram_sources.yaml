@@ -1,0 +1,23 @@
+# Декларативный сид Telegram-источников (Фаза 3).
+#
+# Загрузить:
+#   docker compose exec scraper python -m scraper seed --file seed/telegram_sources.yaml
+#
+# ВАЖНО:
+# * `chat_ref` — только публичные @username / ссылки t.me/<name> / numeric id;
+#   приватные инвайты (t.me/+hash) запрещены — сборщик НЕ вступает в чаты.
+# * по умолчанию `is_active: false` — канал включаем осознанно, после `tg probe`.
+# * `default_subject_id` / `default_institute_id` — подсказки дерева знаний
+#   (id из `subjects` / `institutes`), их можно не задавать.
+sources:
+  - name: "TG: МАИ — учебные материалы (пример)"
+    base_url: "https://t.me/mai_study_example"
+    source_type: telegram
+    adapter_name: telethon
+    crawl_interval_hours: 168
+    max_pages: 1
+    allowed_domains: []
+    is_active: false
+    chat_ref: "@mai_study_example"
+    history_limit: 100
+    config_json: {}

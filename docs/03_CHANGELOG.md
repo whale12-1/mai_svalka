@@ -1,5 +1,82 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — Фаза 3: автосбор из Telegram (Telethon) + полуавтоматическая модерация в боте
+
+Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**.
+Миграция: **`c4e7a91b2d38`** (`telegram sources and moderation`, down_revision `b7d1f4c2a9e3`).
+
+### БД и миграции
+| Файл | Что именно |
+|---|---|
+| `backend/alembic/versions/c4e7a91b2d38_telegram_sources_and_moderation.py` | **новый**: поля Telegram-источника в `web_sources` (`chat_ref`, `tg_chat_id`, `default_institute_id/subject_id` (FK `SET NULL`), `last_message_id`, `history_limit=100`, `last_sync_at`), частичный unique `uq_sources_tg_chat`; `scraped_items_queue.notified_at` + частичный индекс `ix_queue_pending_notified`; новая таблица `telegram_messages` (`uq_tg_message (chat_id, message_id)`, `ix_tg_messages_source`); полный `downgrade` |
+| `backend/app/models_knowledge.py` | `WebSource` — TG-поля и `uq_sources_tg_chat`; `ScrapedItem.notified_at` + `ix_queue_pending_notified`; **новая ORM** `TelegramMessage` |
+| `scraper/scraper/models.py` | те же колонки + таблица `telegram_messages` (Core-контракт, parity-тест) |
+
+### Scraper: Telegram-сборщик (`scraper/scraper/tg/`)
+| Файл | Что именно |
+|---|---|
+| `settings.py` | 20 TG-переменных (`TG_*`), свойства `tg_ready`/`tg_max_file_bytes`, `tg_config_problems()`; `tg_proxy` с фолбэком на `ALL_PROXY` |
+| `tg/types.py` | **новый**: `TgMessage`/`TgDocument`, `message_view()` (duck-typing без Telethon), `group_consecutive()` для бэкфилла |
+| `tg/filters.py` | **новый**: allowlist расширений (`TG_ALLOWED_EXT`), лимит `TG_MAX_FILE_MB`, пропуск видео/кружков/стикеров/голосовых, `sanitize_filename` |
+| `tg/limiter.py` | **новый**: `TgRateLimiter` (2–5 c между запросами) и `call_with_floodwait` (`await asyncio.sleep(e.seconds + 5)`, backoff, 3 попытки) без импорта Telethon |
+| `tg/albums.py` | **новый**: `AlbumAccumulator` — буфер `grouped_id` с таймаутом `TG_ALBUM_WAIT` |
+| `tg/merge.py` | **новый**: `photos_to_pdf` — Pillow (EXIF/даунскейл/JPEG) + `img2pdf.convert(..., nodate=True)`; детерминированный sha256 (кросс-чатовый дедуп) |
+| `tg/staging.py` | **новый**: каталог `/staging/incoming/<sha[:2]>/…`, защита от path traversal, LRU-очистка по `TG_STAGING_MAX_MB` |
+| `tg/decision.py` | **новый**: `decide_moderation()` (ровно 3 исхода: `rejected` / `approved` / `pending`), `merged_findings()` для ручных правок |
+| `tg/cloud/detect.py` | **новый**: распознавание публичных ссылок Яндекс.Диска / Google Диска / GitHub, инвайты и чужие домены игнорируются |
+| `tg/cloud/{stream,yandex,gdrive,github}.py` | **новые**: потоковое скачивание с лимитом и allowlist хостов; Яндекс REST (`public/resources/download`, листинг папки), Google (`drive.usercontent` + confirm-флоу), GitHub (`api` → branch, `codeload` zip, `blob→raw`, gist) |
+| `tg/pipeline.py` | **новый**: `TgPipeline` — идемпотентность `(chat_id, message_id)`, дедуп по sha256, ИИ-классификация, пороги, очередь, staging, ingest из staging, журнал `telegram_messages` |
+| `tg/telethon.py` | **новый**: единственная точка Telethon — `StringSession`, SOCKS/HTTP-прокси (`TG_PROXY`/`ALL_PROXY`), `flood_sleep_threshold=0`, read-only API, запрет инвайтов, `interactive_login()` для `tg login` |
+| `tg/collector.py` | **новый**: `sync_source`/`sync_all` (бэкфилл с курсором), `listen` (+ FlushLoop альбомов), `probe`, `wait_mode` (без ключей не падаем) |
+| `pipeline/staged.py` | **новый**: `ingest_approved_staged()` — до-ингест одобренного из staging на каждом тике (иначе ручное одобрение ждало бы обхода сайта до 168 ч) |
+| `scheduler.py` | вызов `ingest_approved_staged()` в каждом тике |
+| `crawler.py` | `run_source` отказывается обходить `source_type='telegram'` (двойная защита) |
+| `repository.py` | `due_sources` **исключает** `source_type='telegram'`; новый `list_crawlable_sources()`; TG-функции (`tg_sources`, `get_tg_source`, `update_tg_source_state` c `GREATEST`-курсором, `tg_message_seen`, `record_tg_message`, `approved_staged_items`, `mark_item_failed`); health-счётчики `tg_sources_active`/`queue_pending_new` |
+| `__main__.py` | подкоманды `tg login|sync|listen|probe`; `run --all` использует `list_crawlable_sources()`; `SOURCE_FIELDS` расширен TG-полями для сида |
+| `requirements.txt` | `telethon`, `python-socks[asyncio]`, `Pillow`, `img2pdf`, `pypdf` (только для тестов) — без torch/transformers |
+| `seed/telegram_sources.yaml` | **новый**: шаблон Telegram-источника (`is_active: false`) |
+
+### Backend: модерация и бот
+| Файл | Что именно |
+|---|---|
+| `backend/app/services/moderation_view.py` | **новый**: `format_card`, `moderation_keyboard`, `subject_keyboard`, `teacher_keyboard`, `callback_data`/`parse_callback` (лимит 64 байта) — чистая логика без aiogram/БД |
+| `backend/app/bot.py` | **новое**: фоновый `moderation_worker` (только `status=pending&source_type=telegram&notified=false`), карточка файлом из `/staging` (`FSInputFile`), inline-модерация (`✅/🏷/❌`), FSM-уточнение предмета и преподавателя с быстрым выбором из `/directory/subjects` и `/teachers`, команда `/mod`, `dp.startup`/`dp.shutdown`, проверка `chat.id == TG_ADMIN_CHAT_ID` |
+| `backend/app/routers/scraper_admin.py` | `GET /scraper/moderation` — фильтры `source_type`, `notified` + `source_name/source_type` в ответе; **новые** `POST /scraper/moderation/{id}/resolve` (approve/reject + `subject_id/teacher_id/institute_id/discipline/teacher/title/material_type` → `ai_classification.manual_override`) и `POST /scraper/moderation/{id}/notified` |
+| `backend/app/schemas_knowledge.py` | `SourceOut`/`SourceCreateIn`/`SourceUpdateIn` — TG-поля и `source_type=telegram`, `adapter_name=telethon`; `QueueItemOut` — `payload_json`, `notified_at`, `source_name`, `source_type`, `reviewed_at`; **новая** `ModerationResolveIn` |
+
+### Инфраструктура
+| Файл | Что именно |
+|---|---|
+| `docker-compose.yml` | том `tg_staging` (общий для `scraper`, `bot`, `tg_collector`); **новый сервис** `tg_collector` (`build: ./scraper`, `mem_limit: 384m`, `profiles: ["tg"]`, команда `python -m scraper tg listen`); монтирование `/staging` в `scraper` и `bot` |
+| `.env.example` | блок `TG_*` (пустые/безопасные дефолты) + `GITHUB_TOKEN`, `TG_MODERATION_POLL_SECONDS`; `.env` **не менялся** |
+
+### Тесты
+| Файл | Что именно |
+|---|---|
+| `scraper/tests/test_tg_filters.py` | медиа/расширения/размеры, `sanitize_filename` |
+| `scraper/tests/test_tg_albums.py` | буфер альбомов, таймаут, порядок страниц, `drain` |
+| `scraper/tests/test_tg_pdf_merge.py` | 3 страницы, **детерминированный sha256** (пауза 1.1 c между вызовами), отсутствие `/CreationDate`/`/ModDate`, `max_pages`, PNG→JPEG, даунскейл |
+| `scraper/tests/test_tg_cloud_links.py` | детект Я.Диск/Google/GitHub, `public_key`, `file_id`, `blob/raw/gist`, отказ чужим хостам и инвайтам |
+| `scraper/tests/test_tg_cloud_download.py` | `httpx.MockTransport`: Яндекс href, `Content-Length` сверх лимита, HTML вместо файла, чужой хост, Google confirm-флоу, GitHub `blob→raw` и `codeload` zip, `.exe` после скачивания |
+| `scraper/tests/test_tg_decision.py` | границы 0.45/0.80, «предмет не распознан → pending», только 3 статуса, `merged_findings` |
+| `scraper/tests/test_tg_dedup.py` | дубль `(chat_id, message_id)`, один файл из 3 чатов → одна строка очереди, rejected/approved/pending, staging-файл для карточки, видео пропускается |
+| `scraper/tests/test_tg_floodwait.py` | `FloodWaitError` → ровно `seconds + 5`, backoff `2/4`, лимит 3 попытки, паузы только между запросами |
+| `scraper/tests/test_tg_staging.py` | шардирование по sha, path traversal, перемещение файла, LRU-очистка |
+| `scraper/tests/test_tg_settings_gate.py` | wait-mode без ключей, дефолты, фолбэк `ALL_PROXY` |
+| `scraper/tests/test_tg_readonly_guard.py` | статический страж: нет `send_*`, реакций, инвайтов; Telethon только в адаптере/коллекторе |
+| `scraper/tests/test_tg_scheduler_isolation.py` | `due_sources` исключает telegram (SQL + живая БД), `run_source` отказывается |
+| `scraper/tests/test_schema_parity.py` | **дополнен**: TG-колонки `web_sources`, `notified_at`, таблица `telegram_messages`, `uq_tg_message` |
+| `scraper/tests/test_no_ml_imports.py` | **дополнен**: импорт всех модулей `scraper.tg.*` и `pipeline.staged` не тянет torch/transformers |
+| `backend/tests/test_moderation_view.py` | **новый** автономный скрипт: callback-данные ≤64 байт, клавиатуры, карточка (тип/предмет/уверенность/страницы), `manual_override`, устойчивость к битому payload |
+
+### Документация
+| Файл | Что именно |
+|---|---|
+| `docs/01_ARCHITECTURE.md` | сервис `tg_collector`, том `tg_staging`, поток §2.6 «Сбор из Telegram», схема БД |
+| `docs/02_MODULES_OVERVIEW.md` | пакет `scraper/scraper/tg/*`, модерация в `bot.py` |
+| `docs/04_SCRAPER_SPEC.md` | раздел «Telegram-источники»: конфиг, CLI, пороги, антибан, облачные ссылки |
+| `docs/05_CURRENT_STATE.md` | фактическое состояние после Фазы 3 |
+
 ## 2026-12-10 — Фаза 2.6: кафедра 313, реальные PDF МАИ, масштабирование mai-sten, `reprofile`
 
 Ветка: `feature/scraper`. Изменения в рабочем дереве, **коммиты не делались**. Миграций нет.

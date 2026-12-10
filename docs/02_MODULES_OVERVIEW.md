@@ -20,7 +20,8 @@
 | `routers/directory.py` | `/directory/institutes|departments|subjects` |
 | `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` (в т.ч. `aliases`) |
 | `routers/tree.py` | **новый**: `/tree/institutes`, `/tree/institutes/{id}/subjects`, `/tree/subjects/{id}/teachers`, `/tree/teachers/{id}/card`, `/tree/teachers/{id}/materials` |
-| `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation`, `/scraper/health` |
+| `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation` (+`resolve`/`notified`), `/scraper/health` |
+| `services/moderation_view.py` | **Фаза 3**: карточка и клавиатуры модерации Telegram (чистые функции без aiogram/БД) |
 | `routers/ingest.py` | `POST /internal/ingest/material` (только docker-сеть) |
 | `seeds/mai_directory.py` | идемпотентный сид институтов/кафедр/предметов |
 | `seeds/backfill_material_links.py` | **новый**: идемпотентный backfill `materials.{institute_id,subject_id,teacher_id}` по текстовым полям |
@@ -30,7 +31,7 @@
 ## scraper (`scraper/scraper`)
 | Модуль | Ответственность |
 |---|---|
-| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest` |
+| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe` |
 | `settings.py` | env → frozen dataclass, нормализация `DATABASE_URL` в psycopg2 |
 | `db.py` | sync engine, короткие сессии |
 | `models.py` | Core-описание таблиц (контракт для upsert) |
@@ -60,7 +61,23 @@
 | `pipeline/materials.py` | ингест файла в backend (потоком) |
 | `pipeline/articles.py` | `knowledge_articles` |
 | `pipeline/reviews.py` | отзывы + преподаватели |
+| `pipeline/staged.py` | **Фаза 3**: до-ингест одобренных Telegram-элементов из `/staging` на каждом тике |
 | `http/health.py` | stdlib health-сервер |
+
+### scraper: Telegram-сборщик (`scraper/scraper/tg`) — Фаза 3
+| Модуль | Ответственность |
+|---|---|
+| `types.py` | `TgMessage`/`TgDocument`, `message_view()` (duck-typing, без Telethon), `group_consecutive()` |
+| `filters.py` | allowlist расширений, лимит размера, пропуск видео/стикеров/голосовых, `sanitize_filename` |
+| `limiter.py` | `TgRateLimiter` (2–5 c) и `call_with_floodwait` (`e.seconds + 5`, backoff, 3 попытки) |
+| `albums.py` | `AlbumAccumulator` — буфер `grouped_id` с таймаутом |
+| `merge.py` | фото-альбом → PDF (Pillow + img2pdf, детерминированный sha256) |
+| `staging.py` | общий том `/staging`: раскладка по sha, path-guard, LRU-очистка |
+| `decision.py` | пороги модерации (3 исхода) + `merged_findings` для ручных правок |
+| `cloud/` | `detect` (Яндекс/Google/GitHub) + `stream`/`yandex`/`gdrive`/`github` — потоковое скачивание с allowlist |
+| `pipeline.py` | идемпотентность сообщений, дедуп sha256, ИИ-классификация, очередь, ingest из staging |
+| `telethon.py` | единственная точка Telethon: StringSession, прокси, read-only API, `interactive_login()` |
+| `collector.py` | `sync_source`/`sync_all`, `listen`, `probe`, `wait_mode` |
 
 ## frontend (`frontend/src`)
 React 18 + Vite + Tailwind. Страницы: `SearchPage` (библиотека), `MaterialPage`,
@@ -73,3 +90,14 @@ UI «Преподаватели»/«Дерево знаний» пока отс�
 
 ## bot (`backend/app/bot.py`)
 aiogram 3: поиск/фильтры/загрузка файлов через HTTP API backend.
+
+**Фаза 3 — полуавтоматическая модерация.** Фоновая задача `moderation_worker`
+(запускается через `dp.startup`) раз в `TG_MODERATION_POLL_SECONDS` забирает
+`GET /scraper/moderation?status=pending&source_type=telegram&notified=false` и
+отправляет в `TG_ADMIN_CHAT_ID` карточку с файлом из общего тома `/staging`.
+Inline-кнопки: `✅ Одобрить как есть`, `🏷 Уточнить предмет`, `👩‍🏫 Уточнить
+преподавателя`, `❌ Отклонить`. Уточнение — через FSM (`ModerationStates`) с быстрым
+выбором из `/directory/subjects` и `/teachers`; решение уходит в
+`POST /scraper/moderation/{id}/resolve`. Авто-одобренные материалы в админ-чат
+**не** отправляются (анти-спам при бэкфилле). Команда `/mod` — ручной опрос очереди.
+

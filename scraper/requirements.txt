@@ -7,3 +7,12 @@ SQLAlchemy>=2.0
 psycopg2-binary>=2.9
 gigachat>=0.2.4
 pytest>=8.0
+# --- Фаза 3: Telegram-сборщик (лёгкий, БЕЗ torch/transformers) ---
+telethon>=1.36
+# SOCKS/HTTP-прокси для Telethon (тот же приём, что у bot: ALL_PROXY/TG_PROXY).
+python-socks[asyncio]>=2.5
+# Склейка фото-альбомов в многостраничный PDF: img2pdf встраивает JPEG без перекодирования.
+Pillow>=10.0
+img2pdf>=0.5.1
+# Только для тестов: проверка количества страниц/детерминированности PDF.
+pypdf>=4.0

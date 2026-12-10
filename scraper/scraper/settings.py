@@ -76,6 +76,59 @@ class Settings:
     max_depth_default: int
     max_pages_default: int
 
+    # --- Фаза 3: Telegram-сборщик (сервис `tg_collector`, без ML) ---
+    tg_enabled: bool
+    tg_api_id: int
+    tg_api_hash: str
+    tg_session_string: str
+    tg_admin_chat_id: int
+    tg_proxy: str
+    tg_max_file_mb: int
+    tg_delay_min: float
+    tg_delay_max: float
+    tg_history_limit: int
+    tg_album_wait: float
+    tg_max_album_pages: int
+    tg_auto_approve_confidence: float
+    tg_reject_below: float
+    tg_staging_dir: str
+    tg_staging_max_mb: int
+    tg_cloud_enabled: bool
+    tg_github_token: str
+    tg_ingest_batch: int
+    tg_allowed_ext: tuple[str, ...]
+
+    @property
+    def tg_max_file_bytes(self) -> int:
+        return self.tg_max_file_mb * 1024 * 1024
+
+    @property
+    def tg_ready(self) -> bool:
+        """Все ли ключи на месте. Без ключей сервис корректно ждёт настройки."""
+        return bool(
+            self.tg_enabled
+            and self.tg_api_id > 0
+            and self.tg_api_hash
+            and self.tg_session_string
+        )
+
+    def tg_config_problems(self) -> list[str]:
+        """Человеко-читаемый список того, чего не хватает для старта сборщика."""
+        problems: list[str] = []
+        if not self.tg_enabled:
+            problems.append("TG_COLLECTOR_ENABLED=false (сборщик выключен)")
+        if self.tg_api_id <= 0:
+            problems.append("TG_API_ID не задан")
+        if not self.tg_api_hash:
+            problems.append("TG_API_HASH не задан")
+        if not self.tg_session_string:
+            problems.append(
+                "TG_SESSION_STRING не задан (получить: python -m scraper tg login)"
+            )
+        if self.tg_admin_chat_id <= 0:
+            problems.append("TG_ADMIN_CHAT_ID не задан (карточки модерации в бот не пойдут)")
+        return problems
+
     @property
     def db_url(self) -> str:
         """Синхронный DSN для psycopg2 (в .env лежит asyncpg-вариант)."""
@@ -151,4 +204,29 @@ def get_settings() -> Settings:
         allow_local_domains=_bool("SCRAPER_ALLOW_LOCAL_DOMAINS", False),
         max_depth_default=_int("SCRAPER_MAX_DEPTH", 2),
         max_pages_default=_int("SCRAPER_MAX_PAGES", 50),
+        # --- Фаза 3: Telegram ---
+        tg_enabled=_bool("TG_COLLECTOR_ENABLED", False),
+        tg_api_id=_int("TG_API_ID", 0),
+        tg_api_hash=_str("TG_API_HASH"),
+        tg_session_string=_str("TG_SESSION_STRING"),
+        tg_admin_chat_id=_int("TG_ADMIN_CHAT_ID", 0),
+        # Тот же приём, что у сервиса bot: если TG_PROXY не задан, берём ALL_PROXY.
+        tg_proxy=_str("TG_PROXY") or _str("ALL_PROXY"),
+        tg_max_file_mb=_int("TG_MAX_FILE_MB", 30),
+        tg_delay_min=_float("TG_DELAY_MIN", 2.0),
+        tg_delay_max=_float("TG_DELAY_MAX", 5.0),
+        tg_history_limit=_int("TG_HISTORY_LIMIT", 100),
+        tg_album_wait=_float("TG_ALBUM_WAIT", 2.5),
+        tg_max_album_pages=_int("TG_MAX_ALBUM_PAGES", 12),
+        tg_auto_approve_confidence=_float("TG_AUTO_APPROVE_CONFIDENCE", 0.80),
+        tg_reject_below=_float("TG_REJECT_BELOW", 0.45),
+        tg_staging_dir=_str("TG_STAGING_DIR", "/staging"),
+        tg_staging_max_mb=_int("TG_STAGING_MAX_MB", 2048),
+        tg_cloud_enabled=_bool("TG_CLOUD_ENABLED", True),
+        tg_github_token=_str("GITHUB_TOKEN"),
+        tg_ingest_batch=_int("TG_INGEST_BATCH", 3),
+        tg_allowed_ext=_list(
+            "TG_ALLOWED_EXT",
+            ".pdf,.doc,.docx,.txt,.md,.py,.cpp,.c,.h,.ipynb,.zip,.rar,.7z",
+        ),
     )

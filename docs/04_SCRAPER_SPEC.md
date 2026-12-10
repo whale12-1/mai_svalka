@@ -168,6 +168,21 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 | `SCRAPER_PROFILE_BATCH` | 2 | сколько досье обновлять за тик |
 | `SCRAPER_ALLOW_LOCAL_DOMAINS` | false | разрешить localhost (только selftest) |
 | `ADMIN_API_TOKEN` (backend) | пусто | включает проверку `X-Admin-Token` |
+| `TG_COLLECTOR_ENABLED` | false | включает Telegram-сборщик (без него сервис ждёт настройки) |
+| `TG_API_ID` / `TG_API_HASH` | 0 / — | ключи приложения Telegram (my.telegram.org) |
+| `TG_SESSION_STRING` | — | StringSession; получить: `python -m scraper tg login` |
+| `TG_ADMIN_CHAT_ID` | 0 | чат, куда бот шлёт карточки модерации (0 — выключено) |
+| `TG_PROXY` | фолбэк на `ALL_PROXY` | `socks5://host:port` для Telethon |
+| `TG_MAX_FILE_MB` | 30 | жёсткий лимит файла из Telegram |
+| `TG_DELAY_MIN` / `TG_DELAY_MAX` | 2 / 5 | пауза между запросами к Telegram (сек) |
+| `TG_HISTORY_LIMIT` | 100 | глубина первого прохода по чату |
+| `TG_ALBUM_WAIT` / `TG_MAX_ALBUM_PAGES` | 2.5 / 12 | буфер альбома и максимум страниц PDF |
+| `TG_AUTO_APPROVE_CONFIDENCE` / `TG_REJECT_BELOW` | 0.80 / 0.45 | пороги модерации |
+| `TG_STAGING_DIR` / `TG_STAGING_MAX_MB` | `/staging` / 2048 | общий staging-том и его LRU-лимит |
+| `TG_CLOUD_ENABLED` / `GITHUB_TOKEN` | true / — | скачивание облачных ссылок; токен снимает лимит GitHub API |
+| `TG_INGEST_BATCH` | 3 | сколько одобренных элементов до-ингестить за тик |
+| `TG_ALLOWED_EXT` | `.pdf,.doc,.docx,.txt,.md,.py,.cpp,.c,.h,.ipynb,.zip,.rar,.7z` | allowlist документов |
+| `TG_MODERATION_POLL_SECONDS` | 30 | период опроса очереди ботом |
 
 ## 7. Троублшутинг
 
@@ -244,3 +259,96 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 
 `professorrating.org` **не подключён**: `/ru/university/137` отдаёт 403 для честного UA (200 — только
 при подмене UA на Googlebot). Условия и селекторы зафиксированы в `seed/sources.yaml` в комментарии.
+
+## 9. Telegram-источники (Фаза 3)
+
+Отдельный лёгкий сервис **`tg_collector`** (образ `./scraper`, `mem_limit: 384m`,
+`profiles: ["tg"]`) — Telethon, **строго read-only**. Веб-планировщик Telegram-источники
+не трогает: `repository.due_sources()` содержит `source_type <> 'telegram'`, а
+`crawler.run_source()` отказывается их обходить (двойная защита + тест
+`tests/test_tg_scheduler_isolation.py`).
+
+### 9.1 Источник
+
+Источник — строка `web_sources` с `source_type='telegram'`, `adapter_name='telethon'`,
+`base_url='https://t.me/<name>'`, `chat_ref` (`@username` | ссылка | numeric id),
+`history_limit` (по умолчанию 100), `last_message_id` (курсор), `default_institute_id` /
+`default_subject_id` (подсказки дерева), `tg_chat_id` (резолвнутый id, частичный unique
+`uq_sources_tg_chat`). Шаблон: `scraper/seed/telegram_sources.yaml` (`is_active: false`).
+
+```bash
+docker compose exec scraper python -m scraper seed --file seed/telegram_sources.yaml
+```
+
+### 9.2 Команды
+
+| Команда | Что делает |
+|---|---|
+| `python -m scraper tg login` | интерактивная авторизация → печатает `TG_SESSION_STRING` в stdout (в `.env` ничего не пишет) |
+| `python -m scraper tg probe [--source ID]` | проверка настроек и резолв чатов **без** скачивания файлов; без ключей — отчёт и «режим ожидания» |
+| `python -m scraper tg sync [--source ID] [--limit N]` | разовый проход по истории (`min_id = last_message_id`), курсор двигается после каждой группы |
+| `python -m scraper tg listen` | фоновый listener (сервис `tg_collector`) |
+| `docker compose --profile tg up -d tg_collector` | запуск сервиса (по умолчанию не стартует — профиль `tg`) |
+
+Без `TG_COLLECTOR_ENABLED=true` (или без ключей) `tg listen` **не падает**: пишет список
+проблем и ждёт настройки (wait-mode, ~51 МБ RAM).
+
+### 9.3 Политика антибана
+
+1. Только чтение: `get_entity`, `get_messages`, `download_media`. Никаких сообщений,
+   реакций и вступлений по инвайтам (`t.me/+…` → `TelegramReadOnlyError`); страж —
+   `tests/test_tg_readonly_guard.py`.
+2. Между любыми запросами — пауза `TG_DELAY_MIN..TG_DELAY_MAX` (2–5 с).
+3. `FloodWaitError` → строго `await asyncio.sleep(e.seconds + 5)`; прочие временные
+   ошибки — экспоненциальный backoff; максимум 3 попытки.
+4. Видео, кружки, стикеры, голосовые, опросы, гео — пропуск до скачивания.
+5. Документы — только из `TG_ALLOWED_EXT`, размер ≤ `TG_MAX_FILE_MB` (проверяется
+   `document.size` ДО скачивания).
+6. `TelegramClient(..., flood_sleep_threshold=0)` — FloodWait никогда не «съедается»
+   библиотекой молча.
+
+### 9.4 Обработка контента
+
+| Вход | Что делаем |
+|---|---|
+| документ | скачиваем в `/staging` один раз → sha256/md5 → дедуп |
+| фото / альбом (`grouped_id`) | буфер `TG_ALBUM_WAIT` → склейка в многостраничный PDF (Pillow + img2pdf, `nodate=True` + стабилизация `/ID` → одинаковый sha256 для одинаковых фото) |
+| текст с ссылками | Яндекс.Диск (`cloud-api.yandex.net/v1/disk/public/resources/download`, папка → первые N файлов), Google Диск (`drive.usercontent.google.com/download` + confirm-флоу), GitHub (`api` → default_branch, `codeload` zip, `blob→raw`, gist) |
+| всё остальное | `telegram_messages.status='skipped'` с причиной |
+
+Дедупликация двойная: `telegram_messages (chat_id, message_id)` — сообщение
+обрабатывается один раз; `sha256` файла — против `material_files.file_hash` и
+`scraped_items_queue.file_sha256` (частичный unique `uq_queue_sha`). Один конспект,
+пересланный в три чата МАИ, даёт **одну** строку очереди.
+
+### 9.5 Пороги и модерация
+
+| Условие | Статус | Что происходит |
+|---|---|---|
+| `is_educational=false` **или** `confidence < TG_REJECT_BELOW` (0.45) | `rejected` | в библиотеку не идёт, карточка в админ-чат **не** отправляется |
+| `confidence >= TG_AUTO_APPROVE_CONFIDENCE` (0.80) **и** предмет распознан | `approved` | сразу ingest в библиотеку |
+| иначе | `pending` | карточка в `TG_ADMIN_CHAT_ID` с файлом и inline-кнопками |
+
+Решения модератора: `POST /scraper/moderation/{id}/resolve`
+(`decision=approve|reject`, плюс `subject_id`/`teacher_id`/`institute_id`/`discipline`/
+`teacher`/`title`/`material_type`) — уточнения пишутся в
+`ai_classification.manual_override` и применяются при ингесте, файл повторно не
+скачивается. `POST /scraper/moderation/{id}/notified` — отметка «карточка отправлена»
+(анти-спам при бэкфилле 100 сообщений).
+
+Финальный ingest одобренного делает `scraper` на каждом тике
+(`pipeline/staged.py::ingest_approved_staged`), беря файл из общего тома `/staging`;
+после успеха staging-файл удаляется. Если файл истёк (LRU) —
+`moderation_status='failed'` без бесконечных ретраев.
+
+### 9.6 Троублшутинг Telegram
+
+| Симптом | Что смотреть |
+|---|---|
+| `tg probe` показывает `ready: false` | список `problems` (ключи/сессия/админ-чат), `.env.example` |
+| `FloodWait` в логах | это норма: ждём `seconds + 5`; участите паузы (`TG_DELAY_MIN/MAX`) |
+| сессия не авторизуется | `python -m scraper tg login`, проверить `TG_PROXY` |
+| нет карточек в боте | `TG_ADMIN_CHAT_ID`, `docker compose logs bot`, `GET /scraper/moderation?status=pending&source_type=telegram` |
+| файла нет в карточке | `payload_json->>'staging_path'`, том `tg_staging`, `TG_STAGING_MAX_MB` |
+| материал не появился в библиотеке после «Одобрить» | `docker compose logs scraper` (`ingest_approved_staged`), `moderation_status`/`moderation_note` |
+| RAM | `docker stats`: `tg_collector` ~51 МБ в wait-mode, лимит 384 МБ |

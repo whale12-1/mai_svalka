@@ -101,6 +101,17 @@ def tick(settings: Settings) -> None:
     except Exception:  # noqa: BLE001
         logger.exception("Профилирование досье не удалось")
 
+    # Фаза 3: до-ингест одобренных Telegram-элементов из staging.
+    # Не зависит от обхода сайтов (иначе ручное одобрение ждало бы до 168 ч).
+    try:
+        from .pipeline.staged import ingest_approved_staged
+
+        ingested = ingest_approved_staged(settings)
+        with _lock:
+            _state["ingested"] = _state.get("ingested", 0) + ingested
+    except Exception:  # noqa: BLE001 — staging может быть не смонтирован
+        logger.exception("До-ингест одобренных Telegram-элементов не удался")
+
     with _lock:
         _state["last_tick"] = datetime.now(timezone.utc).isoformat()
         _state["last_error"] = None

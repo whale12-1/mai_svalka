@@ -21,6 +21,7 @@ from .models import (
     scraped_items_queue,
     teacher_reviews,
     teachers,
+    telegram_messages,
     web_sources,
 )
 
@@ -38,6 +39,9 @@ def due_sources(limit: int = 5) -> list[dict[str, Any]]:
                max_pages, allowed_domains, config_json, run_requested_at
         FROM web_sources
         WHERE is_active
+          -- Фаза 3: Telegram-источники обслуживает tg_collector (Telethon),
+          -- HTTP-краулер их не обходит НИКОГДА.
+          AND source_type <> 'telegram'
           AND (run_requested_at IS NOT NULL
                OR last_crawled_at IS NULL
                OR last_crawled_at + (crawl_interval_hours * interval '1 hour') < now())
@@ -47,6 +51,17 @@ def due_sources(limit: int = 5) -> list[dict[str, Any]]:
     )
     with session() as db:
         rows = db.execute(stmt, {"lim": limit}).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def list_crawlable_sources() -> list[dict[str, Any]]:
+    """Активные источники для HTTP-краулера (Telegram исключён — см. `due_sources`)."""
+    with session() as db:
+        rows = db.execute(
+            select(web_sources)
+            .where(web_sources.c.is_active.is_(True), web_sources.c.source_type != "telegram")
+            .order_by(web_sources.c.name)
+        ).mappings().all()
     return [dict(row) for row in rows]
 
 
@@ -500,16 +515,164 @@ def save_profile(teacher_id: int, fields: dict[str, Any], reviews_hash: str) -> 
 
 
 
+# --- Telegram-источники (Фаза 3) ---
+
+TG_SOURCE_TYPE = "telegram"
+_UNSET: Any = object()
+
+
+def tg_sources(only_active: bool = True, limit: int = 100) -> list[dict[str, Any]]:
+    """Источники Telegram-сборщика (все или только активные)."""
+    stmt = select(web_sources).where(web_sources.c.source_type == TG_SOURCE_TYPE)
+    if only_active:
+        stmt = stmt.where(web_sources.c.is_active.is_(True))
+    stmt = stmt.order_by(web_sources.c.name).limit(limit)
+    with session() as db:
+        rows = db.execute(stmt).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def get_tg_source(source_id: int) -> dict[str, Any] | None:
+    with session() as db:
+        row = (
+            db.execute(
+                select(web_sources).where(
+                    web_sources.c.id == source_id,
+                    web_sources.c.source_type == TG_SOURCE_TYPE,
+                )
+            )
+            .mappings()
+            .first()
+        )
+    return dict(row) if row else None
+
+
+def update_tg_source_state(
+    source_id: int,
+    *,
+    tg_chat_id: int | None = None,
+    title: str | None = None,
+    last_message_id: int | None = None,
+    history_limit: int | None = None,
+    status: str | None = None,
+    error: Any = _UNSET,
+    synced: bool = True,
+) -> None:
+    """Обновляет состояние Telegram-источника (курсор, статус, ошибку).
+
+    `last_message_id` двигается только вперёд (GREATEST) — повторный бэкфилл
+    не должен откатывать курсор.
+    """
+    values: dict[str, Any] = {"updated_at": _now()}
+    if tg_chat_id:
+        values["tg_chat_id"] = int(tg_chat_id)
+    if title:
+        values["name"] = title[:200]
+    if history_limit:
+        values["history_limit"] = int(history_limit)
+    if status:
+        values["last_status"] = status[:20]
+    if error is not _UNSET:
+        values["last_error"] = ((error or "")[:2000]) or None
+    if synced:
+        values["last_sync_at"] = _now()
+
+    with session() as db:
+        if last_message_id:
+            db.execute(
+                web_sources.update()
+                .where(web_sources.c.id == source_id)
+                .values(
+                    last_message_id=func.greatest(
+                        func.coalesce(web_sources.c.last_message_id, 0), int(last_message_id)
+                    ),
+                    **values,
+                )
+            )
+        else:
+            db.execute(web_sources.update().where(web_sources.c.id == source_id).values(**values))
+
+
+def tg_message_seen(chat_id: int, message_id: int) -> bool:
+    """Сообщение уже обрабатывалось (идемпотентность `(chat_id, message_id)`)."""
+    with session() as db:
+        row = db.execute(
+            select(telegram_messages.c.id)
+            .where(
+                telegram_messages.c.chat_id == int(chat_id),
+                telegram_messages.c.message_id == int(message_id),
+            )
+            .limit(1)
+        ).first()
+    return row is not None
+
+
+def record_tg_message(payload: dict[str, Any]) -> int | None:
+    """Помечает сообщение обработанным. None — уже было (дубль)."""
+    data = dict(payload)
+    data.setdefault("processed_at", _now())
+    stmt = (
+        pg_insert(telegram_messages)
+        .values(**data)
+        .on_conflict_do_nothing(index_elements=["chat_id", "message_id"])
+        .returning(telegram_messages.c.id)
+    )
+    with session() as db:
+        row = db.execute(stmt).first()
+    return int(row[0]) if row else None
+
+
+def approved_staged_items(limit: int = 3) -> list[dict[str, Any]]:
+    """Одобренные элементы Telegram, у которых файл лежит в staging.
+
+    Отдельная выборка нужна, чтобы до-ингест не ждал обхода сайта
+    (`ingest_approved` в crawler вызывается только в конце `run_source`).
+    """
+    stmt = text(
+        """
+        SELECT * FROM scraped_items_queue
+        WHERE moderation_status = 'approved'
+          AND material_id IS NULL
+          AND payload_json->>'staging_path' IS NOT NULL
+        ORDER BY id
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = db.execute(stmt, {"lim": max(1, limit)}).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def mark_item_failed(item_id: int, note: str) -> None:
+    """Элемент очереди не может быть до-ингестнут (например, staging-файл истёк)."""
+    with session() as db:
+        db.execute(
+            scraped_items_queue.update()
+            .where(scraped_items_queue.c.id == item_id)
+            .values(
+                moderation_status="failed",
+                moderation_note=(note or "")[:2000],
+                updated_at=_now(),
+            )
+        )
+
+
 # --- Диагностика ---
+
 
 def health_counters() -> dict[str, int]:
     """Счётчики для /health scraper (один запрос)."""
     stmt = text(
         """
         SELECT
-            (SELECT count(*) FROM web_sources WHERE is_active) AS sources_active,
+            (SELECT count(*) FROM web_sources WHERE is_active AND source_type <> 'telegram')
+                AS sources_active,
+            (SELECT count(*) FROM web_sources WHERE is_active AND source_type = 'telegram')
+                AS tg_sources_active,
             (SELECT count(*) FROM scraped_items_queue WHERE moderation_status = 'pending')
                 AS queue_pending,
+            (SELECT count(*) FROM scraped_items_queue WHERE moderation_status = 'pending'
+                AND notified_at IS NULL) AS queue_pending_new,
             (SELECT count(*) FROM teachers) AS teachers
         """
     )

@@ -1,5 +1,6 @@
 """Управление парсером: источники, ручной запуск, журнал обходов, модерация."""
 from datetime import datetime, timezone
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,17 +10,43 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..db import get_db
 from ..deps import require_admin
-from ..models_knowledge import CrawlRun, ScrapedItem, WebSource
+from ..models_knowledge import CrawlRun, Institute, ScrapedItem, Subject, Teacher, WebSource
 from ..schemas_knowledge import (
     ModerationDecisionIn,
+    ModerationResolveIn,
     QueueItemOut,
     RunOut,
     SourceCreateIn,
     SourceOut,
     SourceUpdateIn,
 )
+from ..services.material_types import normalize_material_type
 
 router = APIRouter(prefix="/scraper", tags=["scraper"])
+
+
+def _queue_out(item: ScrapedItem, source: WebSource | None = None) -> QueueItemOut:
+    """QueueItemOut + имя/тип источника (join, без N+1)."""
+    data = QueueItemOut.model_validate(item)
+    if source is not None:
+        data.source_name = source.name
+        data.source_type = source.source_type
+    return data
+
+
+async def _load_item_with_source(
+    db: AsyncSession, item_id: int
+) -> tuple[ScrapedItem, WebSource | None]:
+    row = (
+        await db.execute(
+            select(ScrapedItem, WebSource)
+            .join(WebSource, ScrapedItem.source_id == WebSource.id)
+            .where(ScrapedItem.id == item_id)
+        )
+    ).first()
+    if not row:
+        raise HTTPException(404, "Queue item not found")
+    return row[0], row[1]
 
 
 @router.get("/sources", response_model=list[SourceOut])
@@ -92,16 +119,104 @@ async def list_runs(
 @router.get("/moderation", response_model=list[QueueItemOut])
 async def list_moderation(
     status: str = Query(default="pending"),
+    source_type: str | None = Query(default=None, description="например, telegram"),
+    notified: bool | None = Query(
+        default=None,
+        description="false — карточка ещё не отправлена в TG_ADMIN_CHAT_ID",
+    ),
     limit: int = Query(default=50, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = (
-        select(ScrapedItem)
-        .where(ScrapedItem.moderation_status == status)
-        .order_by(ScrapedItem.created_at.desc())
-        .limit(limit)
+    stmt = select(ScrapedItem, WebSource).join(
+        WebSource, ScrapedItem.source_id == WebSource.id
     )
-    return list((await db.execute(stmt)).scalars().all())
+    if status:
+        stmt = stmt.where(ScrapedItem.moderation_status == status)
+    if source_type:
+        stmt = stmt.where(WebSource.source_type == source_type)
+    if notified is False:
+        stmt = stmt.where(ScrapedItem.notified_at.is_(None))
+    elif notified is True:
+        stmt = stmt.where(ScrapedItem.notified_at.is_not(None))
+    stmt = stmt.order_by(ScrapedItem.created_at.desc()).limit(limit)
+    rows = (await db.execute(stmt)).all()
+    return [_queue_out(item, source) for item, source in rows]
+
+
+@router.post(
+    "/moderation/{item_id}/resolve",
+    response_model=QueueItemOut,
+    dependencies=[Depends(require_admin)],
+)
+async def resolve_item(
+    item_id: int,
+    data: ModerationResolveIn,
+    db: AsyncSession = Depends(get_db),
+):
+    """Полуавтоматическая модерация из бота: решение + необязательные уточнения.
+
+    Уточнения пишутся в `ai_classification.manual_override`, откуда их читает
+    ингест (`scraper.tg.decision.merged_findings`) — сам файл не перекачивается.
+    """
+    item, source = await _load_item_with_source(db, item_id)
+
+    override: dict[str, Any] = {}
+    if data.subject_id is not None:
+        subject = await db.get(Subject, data.subject_id)
+        if not subject:
+            raise HTTPException(404, "Subject not found")
+        override["subject_id"] = subject.id
+        override["discipline"] = subject.canonical_name
+    if data.teacher_id is not None:
+        teacher = await db.get(Teacher, data.teacher_id)
+        if not teacher:
+            raise HTTPException(404, "Teacher not found")
+        override["teacher_id"] = teacher.id
+        override["teacher"] = teacher.full_name
+    if data.institute_id is not None:
+        institute = await db.get(Institute, data.institute_id)
+        if not institute:
+            raise HTTPException(404, "Institute not found")
+        override["institute_id"] = institute.id
+        override["institute_number"] = institute.number
+    if data.discipline:
+        override["discipline"] = data.discipline.strip()[:200]
+    if data.teacher:
+        override["teacher"] = data.teacher.strip()[:200]
+    if data.material_type:
+        canonical = normalize_material_type(data.material_type)
+        if canonical is None:
+            raise HTTPException(400, f"Unknown material_type: {data.material_type}")
+        override["db_type"] = canonical
+
+    if data.title:
+        item.title = data.title.strip()[:300]
+    if override:
+        findings = dict(item.ai_classification or {})
+        findings["manual_override"] = {**(findings.get("manual_override") or {}), **override}
+        item.ai_classification = findings
+
+    item.moderation_status = "approved" if data.decision == "approve" else "rejected"
+    item.moderation_note = (data.note or f"{data.decision} via bot")[:2000]
+    item.reviewed_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(item)
+    return _queue_out(item, source)
+
+
+@router.post(
+    "/moderation/{item_id}/notified",
+    response_model=QueueItemOut,
+    dependencies=[Depends(require_admin)],
+)
+async def mark_notified(item_id: int, db: AsyncSession = Depends(get_db)):
+    """Отмечает, что карточка отправлена в админ-чат (анти-спам при бэкфилле)."""
+    item, source = await _load_item_with_source(db, item_id)
+    if item.notified_at is None:
+        item.notified_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(item)
+    return _queue_out(item, source)
 
 
 @router.post("/moderation/{item_id}/approve", response_model=QueueItemOut, dependencies=[Depends(require_admin)])
