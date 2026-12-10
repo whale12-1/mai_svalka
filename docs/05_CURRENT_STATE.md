@@ -7,6 +7,39 @@
 **Фаза 4.0** — доводка бэкенда/БД (форматы воркера, статусы, каталог, скачивание, кэш);
 последняя миграция **`d9a4c1b7e2f5`** (`alembic current` → `d9a4c1b7e2f5 (head)`).
 
+## 0.0 LLM-фолбэк DeepSeek ↔ GigaChat (2026-12-10)
+
+Цепочка провайдеров: `LLM_PROVIDER` → `LLM_FALLBACK_PROVIDER` (дефолт `deepseek` → `gigachat`).
+Автоматический переход на резерв при `401/402/403/429/5xx`, таймауте, сетевой ошибке и при
+отсутствии ключа у основного провайдера; circuit-breaker (`LLM_COOLDOWN_SECONDS=300`) пропускает
+провайдера после «жёсткой» ошибки. GigaChat вызывается **строго по одному запросу**:
+`asyncio.Semaphore(1)` (на каждый event loop) в backend и `threading.Lock` в scraper.
+Контейнеры `backend`, `worker`, `scraper` перезапущены (`restart`), образы не пересобирались,
+`hf_cache` не трогался, `.env` не изменялся (только `.env.example`).
+
+| Проверка | Результат |
+|---|---|
+| `python -m tests.test_llm_fallback` (backend) | **ИТОГ: OK (18 тестов)** — фолбэк, breaker, `contextvars`, `Semaphore(1)`/`Lock`, кэш SDK, host-фолбэк |
+| `python -m pytest tests/test_llm_fallback.py -q` (scraper) | **17 passed** |
+| `python -m pytest tests -q` (scraper, полный прогон) | **189 passed in 13.72s** (было 171) |
+| `python -m tests.test_api_smoke` (backend) | **РЕЗУЛЬТАТ: OK** |
+| `python -m scraper selftest` (scraper) | **РЕЗУЛЬТАТ: OK** (stub-режим, токены не тратятся) |
+| Живой мини-запрос GigaChat (~20 токенов) | **OK**: ответ `OK`, host `https://api.giga.chat/v1`, модель `GigaChat-2`, scope `GIGACHAT_API_PERS` |
+| `/health/ready` | `checks` = `db/redis/minio: ok` + новый блок `llm` (`primary`/`fallback`: `provider`, `configured`, `cooldown`) |
+| `http://localhost:9100/health` | добавился блок `llm` (те же поля), счётчики планировщика не изменились |
+| `/search/ai` | новое поле `llm_provider` — кто реально ответил в этом запросе (`deepseek`/`gigachat`/`null`) |
+| RAM (`docker stats --no-stream`) | `scraper` **50.59 MiB / 512 MiB**, backend 504 MiB, worker 2.152 GiB |
+
+**Известное ограничение (host GigaChat).** С текущими `GIGACHAT_CREDENTIALS` официальный
+`https://gigachat.devices.sberbank.ru/api/v1` отвечает **403** (проверено и для `GIGACHAT_API_PERS`,
+и для `B2B`/`CORP`; OAuth на `ngw.devices.sberbank.ru` при этом отвечает 200). Рабочий endpoint для
+этих credentials — `https://api.giga.chat/v1`. Поэтому в коде есть **фолбэк host**:
+`GIGACHAT_BASE_URL` (официальный) → `GIGACHAT_FALLBACK_BASE_URL` (по умолчанию `api.giga.chat`).
+Переключение происходит только при `401/403`, рабочий host запоминается на процесс («липкий»),
+поэтому лишних запросов нет. Когда официальный API станет доступен для ключа — он будет
+использован первым, `GIGACHAT_FALLBACK_BASE_URL` можно опустить в `""`.
+
+
 ## 0. Фаза 4.0 — доводка бэкенда и БД (2026-12-10)
 
 Миграция **`d9a4c1b7e2f5`**: `materials.error_message`, CHECK `ck_materials_status`,
@@ -223,6 +256,12 @@
 6. UI дерева знаний и досье на фронтенде (`/tree/*` уже отдаёт готовые данные).
 7. ГИБРИД: при росте библиотеки — GIN на `teachers.aliases`, индексы `(teacher_id, created_at DESC)`,
    пересмотр размера чанков (600 символов даёт 500–900 чанков на пособие).
+8. **GigaChat**: официальный host `gigachat.devices.sberbank.ru/api/v1` для текущих
+   `GIGACHAT_CREDENTIALS` отвечает 403 → работает host-фолбэк на `api.giga.chat/v1`.
+   Когда доступ к официальному API откроют (или появится сертификат Минцифры), проверить
+   `docker compose exec backend python -m tests.test_llm_fallback` и убрать
+   `GIGACHAT_FALLBACK_BASE_URL`; при переходе на платный тариф — поднять `GIGACHAT_MODEL`
+   до `GigaChat-2-Pro`/`GigaChat-2-Max`.
 
 ### Фаза 3 — что осталось включить руками
 

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import repository
-from .ai.client import GigaChatJSON
+from .ai.client import GigaChatJSON, llm_health
 from .ai.profiler import build_profile
 from .crawler import run_source
 from .db import ping as db_ping
@@ -31,7 +31,13 @@ _lock = threading.Lock()
 
 def health_state() -> dict[str, Any]:
     with _lock:
-        return dict(_state)
+        state = dict(_state)
+    # Статус LLM: только имена провайдеров и булевы (без ключей).
+    try:
+        state["llm"] = llm_health(get_settings())
+    except Exception:  # noqa: BLE001 — health не должен падать из-за LLM
+        state["llm"] = {"error": "unavailable"}
+    return state
 
 
 def profile_pending(settings: Settings) -> int:
@@ -138,6 +144,13 @@ def run_forever() -> None:
         settings.llm_provider,
         settings.auto_approve_confidence,
         settings.max_ingest_per_run,
+    )
+    logger.info(
+        "LLM: основная=%s (%s), резерв=%s, breaker=%ss — GigaChat строго 1 поток",
+        settings.llm_provider,
+        settings.llm_model,
+        settings.llm_fallback_provider or "нет",
+        settings.llm_cooldown_seconds,
     )
 
     while True:

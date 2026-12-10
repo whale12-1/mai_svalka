@@ -41,15 +41,36 @@ class Settings(BaseSettings):
             if origin and origin.strip()
         ]
 
-    # --- LLM-провайдер: deepseek (основной) | gigachat (резерв) ---
-    # Смена значения подхватывается только после пересоздания контейнеров
-    # (docker compose up -d backend worker), поэтому кэш HF живёт в named volume hf_cache.
-    llm_provider: str = "gigachat"
+    # --- LLM: основной провайдер + автоматический резерв (DeepSeek ↔ GigaChat) ---
+    # Смена значения подхватывается после рестарта контейнеров
+    # (`docker compose restart backend worker`), кэш HF при этом не трогается.
+    llm_provider: str = "deepseek"
+    # Резерв: "" / "none" / "off" или совпадение с основным → фолбэк выключен.
+    llm_fallback_provider: str | None = "gigachat"
+    # Circuit-breaker: сколько секунд пропускать провайдера после «жёсткой» ошибки
+    # (402 «кончились средства», 401/403 «битый ключ»). Транзиентные ошибки — не дольше 30 с.
+    llm_cooldown_seconds: float = 300.0
+
     deepseek_api_key: str | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
-    # Таймаут одного HTTP-запроса к DeepSeek (сек). GigaChat SDK таймаутит сам.
+    # Таймаут одного HTTP-запроса к DeepSeek (сек).
     deepseek_timeout: float = 60.0
+
+    # GigaChat: OAuth-токен запрашивает SDK (ngw.devices.sberbank.ru) и кэширует его
+    # внутри инстанса (~30 мин), поэтому отдельный клиент не нужен.
+    gigachat_credentials: str | None = None
+    # API_PERS — физлицо (бесплатный лимит, 1 поток); API_B2B/API_CORP — юрлицо.
+    gigachat_scope: str = "GIGACHAT_API_PERS"
+    # Оптимальный дефолт для API_PERS — базовая GigaChat-2 (Pro/Max требуют платного тарифа).
+    gigachat_model: str = "GigaChat-2"
+    gigachat_base_url: str = "https://gigachat.devices.sberbank.ru/api/v1"
+    # Резервный host GigaChat (используется только при 401/403 на основном).
+    # '' → переключение хостов выключено.
+    gigachat_fallback_base_url: str | None = "https://api.giga.chat/v1"
+    gigachat_timeout: float = 60.0
+    # Цепочка TLS подписана корневым сертификатом Минцифры, которого нет в образе.
+    gigachat_verify_ssl: bool = False
 
     class Config:
         env_file = ".env"

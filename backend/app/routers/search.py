@@ -11,6 +11,7 @@ from ..schemas import SearchResponse, MaterialListOut
 from ..models import Material
 from ..config import settings # <-- ДЛЯ REDIS_URL
 from ..ai_service import get_embedding, ask_gigachat, extract_search_keywords, reranker_model
+from ..llm_client import provider_used
 from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
 from ..services.material_types import normalize_material_type
 from ..services.teacher_context import (
@@ -253,6 +254,8 @@ async def ai_search(
             "applied_context": applied_context,
             "requested_context": requested_context,
             "context_fallback": context_fallback,
+            # LLM не вызывался — провайдера нет.
+            "llm_provider": None,
         }
 
     # 4. МАГИЯ РЕРАНКЕРА (только если в библиотеке есть чанки)
@@ -285,6 +288,9 @@ async def ai_search(
     
     result = {
         "answer": answer,
+        # Какой провайдер реально ответил в ЭТОМ запросе (contextvars — без гонки
+        # между параллельными /search/ai): "deepseek" | "gigachat" | None.
+        "llm_provider": provider_used(),
         "sources": sources,
         "teachers": [
             {"id": t["id"], "full_name": t["full_name"], "aliases": t.get("aliases", [])}

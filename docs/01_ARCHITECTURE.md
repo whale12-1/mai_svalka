@@ -98,21 +98,40 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 Если `document_chunks` пуст, но найдены досье преподавателей или статьи, ответ всё равно
 генерируется по ним (`search.py`: заглушка только когда пусты **все три** источника).
 
-### 2.4 LLM-провайдер: DeepSeek (основной) + GigaChat (резерв)
+### 2.4 LLM: DeepSeek (основной) + GigaChat (резерв) с авто-фолбэком
 
-* Выбор — переменная `LLM_PROVIDER` (`deepseek` | `gigachat`), читается из `backend/app/config.py`
-  и `scraper/scraper/settings.py`.
-* Лёгкий клиент backend — `backend/app/llm_client.py`: **без torch/sentence_transformers**,
-  поэтому его можно проверять отдельным процессом без загрузки ~2 ГБ моделей.
-  `httpx.AsyncClient` — для FastAPI (`ask_gigachat`, `/search/ai`), `httpx.Client` —
-  для Celery (`extract_metadata_sync` в `app/worker.py`).
+* Цепочка провайдеров: `LLM_PROVIDER` → `LLM_FALLBACK_PROVIDER` (дефолт `deepseek` → `gigachat`);
+  пустое значение / `none` / `off` / совпадение с основным → фолбэк выключен. Читается из
+  `backend/app/config.py` и `scraper/scraper/settings.py` (в scraper есть override
+  `SCRAPER_LLM_PROVIDER` / `SCRAPER_LLM_FALLBACK_PROVIDER`, legacy `SCRAPER_LLM_MODE` сохранён).
+* Клиенты: backend — `backend/app/llm_client.py` (**без torch/sentence_transformers**, проверяется
+  отдельным процессом), scraper — `scraper/scraper/ai/client.py` (`GigaChatJSON`, sync).
+* Автоматический переход на резерв: HTTP `401/402/403/429/5xx`, таймаут, сетевая ошибка,
+  отсутствие ключа у основного провайдера при наличии ключа у резервного.
+* Circuit-breaker: после `401/402/403` провайдер пропускается `LLM_COOLDOWN_SECONDS` (300 c),
+  после транзиентной ошибки — не дольше 30 c; окно восстанавливается автоматически, статус виден
+  в `/health/ready` (`llm.primary.cooldown`) и в `/health` scraper.
+* **Лимит «1 поток» физлица Сбера**: GigaChat вызывается строго по одному запросу —
+  `asyncio.Semaphore(1)` (семафор на каждый event loop, чтобы не ловить «bound to a different loop»)
+  в backend и `threading.Lock` в scraper; ожидание пишется в лог INFO.
+* GigaChat — SDK `gigachat` 0.2.4 (уже в обоих образах, пересборка не нужна): OAuth-токен SDK
+  получает на `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` и кэширует внутри инстанса (~30 мин).
+  Параметры: `GIGACHAT_SCOPE` (`GIGACHAT_API_PERS`), `GIGACHAT_MODEL` (`GigaChat-2` — доступна на
+  бесплатном API_PERS; Pro/Max требуют платного тарифа), `GIGACHAT_TIMEOUT`, `GIGACHAT_VERIFY_SSL=false`.
+  Async- и sync-инстансы разные, кэш клиентов — по host и по event loop.
+* **Фолбэк host GigaChat**: `GIGACHAT_BASE_URL` (официальный `gigachat.devices.sberbank.ru/api/v1`) →
+  `GIGACHAT_FALLBACK_BASE_URL` (`api.giga.chat/v1`). Переключение только при `401/403`, рабочий host
+  запоминается на процесс; `GIGACHAT_FALLBACK_BASE_URL=""` отключает переключение.
 * DeepSeek: `POST {DEEPSEEK_BASE_URL}/chat/completions`, `Authorization: Bearer <ключ>`
-  (заголовок никогда не логируется), таймаут `DEEPSEEK_TIMEOUT` (60 с), 3 попытки с
-  экспоненциальным backoff на таймауты и HTTP `429/5xx`, затем автоматический откат на GigaChat.
-* Scraper: `response_format={"type":"json_object"}` + `temperature=0.0`; слово `json`
-  гарантируется в промпте (иначе DeepSeek отдаёт HTTP 400). Ответ проходит через
-  `parse_llm_json` + Pydantic-валидацию (как и раньше).
-* Ключ хранится **только** в локальном `.env` (`DEEPSEEK_API_KEY`); в `.env.example` — пустой шаблон.
+  (заголовок никогда не логируется), таймаут `DEEPSEEK_TIMEOUT` (60 c), 3 попытки с экспоненциальным
+  backoff на таймауты и `429/5xx`; `response_format=json_object` + слово `json` в промпте
+  (иначе HTTP 400). У GigaChat `response_format` нет — слово `json` добавляется в промпт.
+* Прозрачность: провайдер, ответивший в **текущем** запросе, хранится в `contextvars`
+  (`provider_used()`), поэтому параллельные `/search/ai` не перетирают друг друга; ответ
+  `/search/ai` содержит поле `llm_provider`, глобальная статистика — в `llm_status()`.
+  Ни ключи, ни промпты, ни токены в логи не попадают.
+* Ключи хранятся **только** в локальном `.env`; в `.env.example` — пустые шаблоны.
+
 
 ### 2.6 Сбор материалов из Telegram (Фаза 3)
 

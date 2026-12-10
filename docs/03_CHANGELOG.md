@@ -1,5 +1,53 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — Надёжный LLM-фолбэк DeepSeek ↔ GigaChat (backend + scraper)
+
+Ветка: `feature/scraper`. Миграции не требовались. Контейнеры `backend`, `worker`, `scraper`
+только перезапущены (`docker compose restart backend worker scraper`); образы **не пересобирались**,
+том `hf_cache` **не трогался**, `docker compose down` не выполнялся. Локальный `.env` не изменялся:
+новые переменные описаны в `.env.example` и имеют безопасные дефолты в коде.
+
+### backend
+| Файл | Что именно |
+|---|---|
+| `backend/app/config.py` | `llm_provider` (дефолт `deepseek`), `llm_fallback_provider="gigachat"`, `llm_cooldown_seconds=300`, `gigachat_credentials`, `gigachat_scope=GIGACHAT_API_PERS`, `gigachat_model=GigaChat-2`, `gigachat_base_url` (официальный `gigachat.devices.sberbank.ru/api/v1`), `gigachat_fallback_base_url=api.giga.chat/v1`, `gigachat_timeout`, `gigachat_verify_ssl=false` |
+| `backend/app/llm_client.py` | переписан: цепочка `provider_chain()` (пусто/`none`/совпадение с основным → фолбэк выключен), `LLMUnavailable(provider,status)`, circuit-breaker (`401/402/403` → 300 c, транзиентные → ≤30 c), `asyncio.Semaphore(1)` (на каждый event loop) и `threading.Lock` вокруг GigaChat, `contextvars`-провайдер вызова (`provider_used()`) + глобальный `llm_status()` для `/health/ready`, `reset_runtime_state()`, логирование через `logging` (без `print`), SDK `gigachat` с конфигурируемыми `base_url/scope/model/timeout/verify`, отдельные sync/async клиенты и кэш по host + авто-переключение host при 401/403 («липкий» рабочий host), `Authorization`/промпты не логируются |
+| `backend/app/main.py` | `/health/ready`: новый блок `llm` (`primary`/`fallback`: `provider`, `configured`, `cooldown`) — аддитивно, `checks`/503 не изменились |
+| `backend/app/routers/search.py` | `/search/ai`: поле `llm_provider` (кто реально ответил в **этом** запросе; `None` у заглушки) |
+
+### scraper
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/settings.py` | `SCRAPER_LLM_PROVIDER` → `SCRAPER_LLM_MODE` (legacy) → `LLM_PROVIDER` → `deepseek`; `SCRAPER_LLM_FALLBACK_PROVIDER`/`LLM_FALLBACK_PROVIDER` (`""`/`none`/равен основному → выключен); `llm_cooldown_seconds`, `gigachat_scope/model/base_url/fallback_base_url/timeout/verify_ssl`; раздельные `deepseek_model` и `gigachat_model` |
+| `scraper/scraper/ai/client.py` | `GigaChatJSON`: цепочка провайдеров с фолбэком, `LLMError(provider,status)`, breaker, `threading.Lock` вокруг GigaChat (лимит 1 поток), фолбэк host при 401/403, `provider_used`, `llm_health()`, `reset_breaker()`; `_giga_content()` без изменений логики; исправлен баг «в GigaChat уходила модель DeepSeek» |
+| `scraper/scraper/scheduler.py` | `/health` (`state_provider`) отдаёт блок `llm`; стартовый лог «основная/резерв/breaker» |
+
+### Тесты
+| Файл | Что именно |
+|---|---|
+| `backend/tests/test_llm_fallback.py` | **новый** script-style (без torch, без ключей): успешный DeepSeek, изоляция `contextvars`, фолбэк на 402/429/таймауте, breaker и его окно, кэш SDK-клиента и пересоздание при смене loop, `Semaphore(1)`,`threading.Lock`, graceful-ошибка двух провайдеров, выключенный фолбэк, нет ключа, `stub`, `llm_status` без секретов, JSON-подсказка, kwargs GigaChat, host-фолбэк — **18 проверок** |
+| `scraper/tests/test_llm_fallback.py` | **новый** (pytest): цепочка и обратный порядок, breaker, `SCRAPER_LLM_PROVIDER`/`_MODE`/`_FALLBACK_PROVIDER`, `stub`, сериализация GigaChat в двух потоках, модели по провайдерам, host-фолбэк, `llm_health` — **17 тестов** |
+
+### Конфиги и документация
+| Файл | Что именно |
+|---|---|
+| `.env.example` | `LLM_PROVIDER=deepseek`, `LLM_FALLBACK_PROVIDER=gigachat`, `LLM_COOLDOWN_SECONDS=300`, `DEEPSEEK_TIMEOUT`, `GIGACHAT_CREDENTIALS=`, `GIGACHAT_SCOPE`, `GIGACHAT_MODEL`, `GIGACHAT_BASE_URL`, `GIGACHAT_FALLBACK_BASE_URL`, `GIGACHAT_TIMEOUT`, `GIGACHAT_VERIFY_SSL`, `SCRAPER_LLM_PROVIDER=`, `SCRAPER_LLM_FALLBACK_PROVIDER=`; боевой `TELEGRAM_BOT_TOKEN` заменён на пустой шаблон (сам `.env` не тронут) |
+| `docs/01_ARCHITECTURE.md` | §2.4 переписан под фолбэк/breaker/лимит 1 поток/host-фолбэк/health |
+| `docs/05_CURRENT_STATE.md` | новые факты проверок и известное ограничение по официальному host GigaChat |
+
+### Результаты проверок (факты)
+| Проверка | Результат |
+|---|---|
+| `docker compose exec backend python -m tests.test_llm_fallback` | **ИТОГ: OK (18 тестов)** |
+| `docker compose exec scraper python -m pytest tests/test_llm_fallback.py -q` | **17 passed** |
+| `docker compose exec scraper python -m pytest tests -q` | **189 passed in 13.72s** (было 171) |
+| `docker compose exec backend python -m tests.test_api_smoke` | **РЕЗУЛЬТАТ: OK** |
+| `docker compose exec scraper python -m scraper selftest` | **РЕЗУЛЬТАТ: OK** (stub-режим, токены не тратились) |
+| Живой мини-запрос GigaChat (~20 токенов) | **OK**: ответ `OK`, host `https://api.giga.chat/v1`, модель `GigaChat-2`, scope `GIGACHAT_API_PERS` |
+| `GET /health/ready` | `{"ok":true,"checks":{…},"llm":{"primary":{"provider":"deepseek","configured":true,…},"fallback":{"provider":"gigachat","configured":true,…}}}` |
+| `GET http://localhost:9100/health` | блок `llm` с `primary`/`fallback` (`configured: true`) |
+| `docker stats --no-stream` | scraper **50.59 MiB / 512 MiB**, backend 504 MiB, worker 2.152 GiB, bot 159 MiB |
+
 ## 2026-12-10 — Фаза 4.0: доводка бэкенда до идеала (аудит + исправления)
 
 Ветка: `feature/scraper`. Миграция: **`d9a4c1b7e2f5`** (`down_revision` `c4e7a91b2d38`,

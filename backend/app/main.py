@@ -15,6 +15,7 @@ from sqlalchemy import text
 from . import storage
 from .config import settings
 from .db import engine
+from .llm_client import llm_status
 from .routers import auth, directory, ingest, materials, scraper_admin, search, teachers, threads, tree, votes
 
 app = FastAPI(title="Student Hub API")
@@ -78,6 +79,13 @@ async def health_ready():
         checks["minio"] = f"error: {type(exc).__name__}"
 
     ready = all(value == "ok" for value in checks.values())
+    # Статус LLM (только имена провайдеров и булевы) — справочно, на readiness не влияет:
+    # поиск по библиотеке работает и без модели, а деградация LLM видна в `/health/ready`.
+    try:
+        llm = llm_status()
+    except Exception as exc:  # noqa: BLE001 — health не должен падать из-за LLM
+        llm = {"error": type(exc).__name__}
     return JSONResponse(
-        status_code=200 if ready else 503, content={"ok": ready, "checks": checks}
+        status_code=200 if ready else 503,
+        content={"ok": ready, "checks": checks, "llm": llm},
     )
