@@ -11,10 +11,17 @@ import ForumPage from "./pages/ForumPage";
 import CreateThreadPage from "./pages/CreateThreadPage";
 import ThreadPage from "./pages/ThreadPage";
 import NotFoundPage from "./pages/NotFoundPage";
+import TreePage from "./pages/TreePage";
+import TeachersPage from "./pages/TeachersPage";
+import TeacherDetailPage from "./pages/TeacherDetailPage";
+import AiAssistantPage from "./pages/AiAssistantPage";
 
 const NAV_ITEMS = [
   { to: "/", label: "Главная", end: true },
+  { to: "/tree", label: "Дерево МАИ", end: false },
+  { to: "/teachers", label: "Преподаватели", end: false },
   { to: "/library", label: "Библиотека", end: false },
+  { to: "/ai", label: "ИИ-поиск", end: false },
   { to: "/forum", label: "Форум", end: false },
 ];
 
@@ -35,7 +42,7 @@ export default function App() {
           <ScrollToTop />
           <div className="app-shell flex min-h-screen flex-col">
             <header className="sticky top-0 z-30 border-b border-line bg-canvas/85 backdrop-blur-md">
-              <nav className="mx-auto flex h-[72px] max-w-[1440px] items-center justify-between gap-3 px-5 sm:px-8">
+              <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-3 gap-y-1 px-5 py-2 sm:px-8">
                 <Link to="/" className="group flex items-center gap-3">
                   <span className="grid h-9 w-9 -rotate-6 place-items-center border border-mai/60 font-mono text-[11px] font-semibold text-cyan shadow-[0_0_18px_rgba(7,92,255,0.27)] transition-transform group-hover:rotate-0">
                     SD
@@ -45,14 +52,14 @@ export default function App() {
                   </span>
                 </Link>
 
-                <div className="flex items-center gap-1 sm:gap-2">
+                <div className="no-scrollbar order-3 -mx-1 flex w-full items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 md:overflow-visible">
                   {NAV_ITEMS.map((item) => (
                     <NavLink
                       key={item.to}
                       to={item.to}
                       end={item.end}
                       className={({ isActive }) =>
-                        `relative px-2.5 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] ${
+                        `relative shrink-0 whitespace-nowrap px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] ${
                           isActive ? "text-ink" : "text-ink-muted hover:text-ink"
                         }`
                       }
@@ -86,6 +93,10 @@ export default function App() {
             <main className="flex-1">
               <Routes>
                 <Route path="/" element={<HomePage />} />
+                <Route path="/tree" element={<TreePage />} />
+                <Route path="/teachers" element={<TeachersPage />} />
+                <Route path="/teachers/:id" element={<TeacherDetailPage />} />
+                <Route path="/ai" element={<AiAssistantPage />} />
                 <Route path="/library" element={<LibraryPage />} />
                 <Route path="/m/:id" element={<MaterialPage />} />
                 <Route path="/upload" element={<UploadPage />} />

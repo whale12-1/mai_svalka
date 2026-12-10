@@ -97,6 +97,7 @@ def check_sql() -> bool:
     for fragment in (
         "scope AS",
         "JOIN materials",
+        "m.id AS material_id",
         "CAST(:teacher_id AS integer)",
         "CAST(:material_type AS varchar)",
         "c.material_id IN (SELECT id FROM scope)",

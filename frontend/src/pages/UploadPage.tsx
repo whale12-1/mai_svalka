@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, FileUp, Plus, Trash2, UploadCloud } from "lucide-react";
 import {
   getInstitutes,
@@ -9,7 +9,7 @@ import {
   type Institute,
   type Subject,
 } from "../api";
-import { MATERIAL_TYPE_OPTIONS, formatBytes } from "../lib/labels";
+import { MATERIAL_TYPE_OPTIONS, formatBytes, instituteLabel } from "../lib/labels";
 import { useToast } from "../components/ToastProvider";
 
 const MAX_FILE_MB = 50;
@@ -20,10 +20,15 @@ const EMPTY_FORM = { title: "", description: "", type: "lab", teacher: "" };
 
 export default function UploadPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const [form, setForm] = useState(EMPTY_FORM);
+  // Переход из карточки преподавателя: `/upload?teacher=Афонин%20А.А.`
+  const [form, setForm] = useState(() => ({
+    ...EMPTY_FORM,
+    teacher: (searchParams.get("teacher") ?? "").trim(),
+  }));
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -190,8 +195,8 @@ export default function UploadPage() {
             >
               <option value="">Не указан</option>
               {institutes.map((institute) => (
-                <option key={institute.id} value={institute.id}>
-                  №{institute.number} · {institute.short_name || institute.name}
+                <option key={institute.id} value={institute.id} title={institute.name}>
+                  {instituteLabel(institute)}
                 </option>
               ))}
             </select>

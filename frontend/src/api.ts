@@ -26,7 +26,8 @@ export interface MaterialListItem {
   id: number;
   title: string;
   teacher: string;
-  discipline: string;
+  /** Может быть `null` в БД (материал без дисциплины) — бэкенд отдаёт `null` с фазы 4.2. */
+  discipline: string | null;
   type: MaterialType | string;
   tags: string[];
   score: number;
@@ -36,6 +37,10 @@ export interface MaterialListItem {
   downloads: number;
   status: MaterialStatus | string;
 }
+
+/** Минимум, который нужен `MaterialCard` (материалы преподавателя приходят без тегов/института). */
+export type MaterialCardItem = Pick<MaterialListItem, "id" | "title"> &
+  Partial<Omit<MaterialListItem, "id" | "title">>;
 
 export interface MaterialPage {
   items: MaterialListItem[];
@@ -102,10 +107,153 @@ export interface TreeInstitute extends Institute {
   materials_count: number;
 }
 
+// --- Дерево знаний и преподаватели (Фаза 4.2) -------------------------------
+
+export interface TreeSubject {
+  id: number;
+  canonical_name: string;
+  aliases: string[];
+  department_id: number | null;
+  department_code: string | null;
+  /** Преподаватели по материалам предмета (сейчас всегда 0 — у материалов нет teacher_id). */
+  teachers_count: number;
+  /** Преподаватели кафедры предмета — честный счётчик для карточки уровня 2. */
+  department_teachers_count: number;
+  materials_count: number;
+}
+
+export interface TreeTeacher {
+  id: number;
+  full_name: string;
+  surname: string;
+  aliases: string[];
+  department_id: number | null;
+  department_code: string | null;
+  institute_number: number | null;
+  teaching_style: string | null;
+  strictness_score: number | null;
+  reviews_count: number;
+  materials_count: number;
+  has_profile: boolean;
+}
+
+export interface TeacherListItem {
+  id: number;
+  full_name: string;
+  surname: string;
+  aliases: string[];
+  department_id: number | null;
+  department_code: string | null;
+  institute_number: number | null;
+  academic_degree: string | null;
+  teaching_style: string | null;
+  strictness_score: number | null;
+  reviews_count: number;
+  has_profile: boolean;
+}
+
+export interface TeacherListPage {
+  items: TeacherListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/** Универсальная карточка преподавателя: каталог, дерево и карточка отдают разные наборы полей. */
+export interface TeacherCardData {
+  id: number;
+  full_name: string;
+  aliases?: string[];
+  department_code?: string | null;
+  institute_number?: number | null;
+  academic_degree?: string | null;
+  reviews_count?: number;
+  has_profile?: boolean;
+  materials_count?: number;
+}
+
+/** Лёгкая запись для выпадающих списков (`GET /directory/teachers`). */
+export interface DirectoryTeacher {
+  id: number;
+  full_name: string;
+  department_code: string | null;
+  institute_id: number | null;
+  institute_number: number | null;
+}
+
+export interface DirectoryTeachersPage {
+  items: DirectoryTeacher[];
+  total: number;
+}
+
+export interface MaterialTab {
+  type: string;
+  label: string;
+  count: number;
+}
+
+export interface TeacherReview {
+  id: number;
+  source_url: string;
+  raw_text: string;
+  rating: number | null;
+  review_date: string | null;
+  created_at: string | null;
+}
+
+export interface TeacherCard {
+  id: number;
+  full_name: string;
+  surname: string;
+  aliases: string[];
+  department_id: number | null;
+  department_code: string | null;
+  department_name: string | null;
+  institute_id: number | null;
+  institute_number: number | null;
+  academic_degree: string | null;
+  official_url: string | null;
+  teaching_style: string | null;
+  strictness_score: number | null;
+  requirements_summary: string | null;
+  exam_tips: string | null;
+  ai_assistant_instructions: string | null;
+  reviews_count: number;
+  reviews: TeacherReview[];
+  tabs: MaterialTab[];
+  materials_total: number;
+  subject_id: number | null;
+  profile_updated_at: string | null;
+  /** Предметы кафедры и дисциплины материалов — чипсы под шапкой карточки. */
+  subjects: string[];
+}
+
+export interface TeacherMaterialItem {
+  id: number;
+  title: string;
+  type: string;
+  type_label: string;
+  discipline: string;
+  course: number | null;
+  semester: number | null;
+  score: number;
+  created_at: string | null;
+}
+
+export interface TeacherMaterialsPage {
+  items: TeacherMaterialItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  tabs: MaterialTab[];
+}
+
 export interface AiTeacherRef {
   id: number;
   full_name: string;
   aliases: string[];
+  /** Код кафедры (аддитивно с фазы 4.2) — чипс «Каф. 305» в ответе ИИ. */
+  department_code?: string | null;
 }
 
 export interface AiArticleRef {
@@ -114,15 +262,29 @@ export interface AiArticleRef {
   url: string;
 }
 
-/** `GET /search/ai`: `sources` — только названия документов (id бэкенд не отдаёт). */
+/** Источник ответа с id материала — ссылка на `/m/:id`. */
+export interface AiSourceItem {
+  id: number;
+  title: string;
+}
+
+export interface AiContext {
+  institute_id?: number | null;
+  subject_id?: number | null;
+  teacher_id?: number | null;
+  material_type?: string | null;
+}
+
+/** `GET /search/ai`: `sources` (названия) + аддитивные `source_items` (с id). */
 export interface AiSearchResponse {
   answer: string;
   llm_provider: string | null;
   sources: string[];
+  source_items?: AiSourceItem[];
   teachers: AiTeacherRef[];
   knowledge_articles: AiArticleRef[];
-  applied_context?: Record<string, number | null>;
-  requested_context?: Record<string, number | null>;
+  applied_context?: AiContext;
+  requested_context?: AiContext;
   context_fallback?: string;
 }
 
@@ -174,7 +336,41 @@ export interface AiQuery {
 export interface SubjectQuery {
   q?: string;
   department_code?: string;
+  /** Каскад: только предметы кафедр выбранного института (и его материалов). */
+  institute_id?: number | string | null;
   limit?: number;
+}
+
+export interface DirectoryTeachersQuery {
+  institute_id?: number | string | null;
+  subject_id?: number | string | null;
+  q?: string;
+  limit?: number;
+}
+
+export interface TeacherQuery {
+  q?: string;
+  department_code?: string;
+  institute_number?: number | string | null;
+  institute_id?: number | string | null;
+  subject_id?: number | string | null;
+  has_profile?: boolean;
+  subject?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface TreeSubjectTeachersQuery {
+  institute_id?: number | string | null;
+  page?: number;
+  page_size?: number;
+}
+
+export interface TeacherMaterialsQuery {
+  type?: string;
+  subject_id?: number | string | null;
+  page?: number;
+  page_size?: number;
 }
 
 export interface CreateThreadInput {
@@ -249,7 +445,7 @@ export interface RequestOptions extends Omit<RequestInit, "body"> {
   body?: BodyInit | null;
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function fetchApi(path: string, options: RequestOptions = {}): Promise<Response> {
   const { headers, ...rest } = options;
   let res: Response;
   try {
@@ -269,10 +465,30 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (!res.ok) {
     throw new ApiError(res.status, await extractDetail(res));
   }
+  return res;
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const res = await fetchApi(path, options);
   if (res.status === 204) {
     return undefined as T;
   }
   return (await res.json()) as T;
+}
+
+/** Ответ списка + `X-Total-Count` из заголовка (пагинация `/tree/subjects/{id}/teachers`). */
+async function requestWithTotal<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<{ data: T; total: number | null }> {
+  const res = await fetchApi(path, options);
+  const header = res.headers.get("X-Total-Count");
+  const parsed = header === null ? Number.NaN : Number(header);
+  const total = Number.isFinite(parsed) ? parsed : null;
+  if (res.status === 204) {
+    return { data: undefined as T, total };
+  }
+  return { data: (await res.json()) as T, total };
 }
 
 /** Добавляет `?download=true`, чтобы backend отдал файл как вложение (`attachment`). */
@@ -328,8 +544,63 @@ export function getSubjects(params: SubjectQuery = {}, signal?: AbortSignal): Pr
   return request<Subject[]>(`/directory/subjects${toQuery({ ...params })}`, { signal });
 }
 
+/** Все преподаватели А–Я для выпадающих списков (`total` — для подписи «Любой (237)»). */
+export function getDirectoryTeachers(
+  params: DirectoryTeachersQuery = {},
+  signal?: AbortSignal,
+): Promise<DirectoryTeachersPage> {
+  return request<DirectoryTeachersPage>(`/directory/teachers${toQuery({ ...params })}`, { signal });
+}
+
 export function getTreeInstitutes(signal?: AbortSignal): Promise<TreeInstitute[]> {
   return request<TreeInstitute[]>("/tree/institutes", { signal });
+}
+
+export function getTreeSubjects(
+  instituteId: number | string,
+  signal?: AbortSignal,
+): Promise<TreeSubject[]> {
+  return request<TreeSubject[]>(`/tree/institutes/${instituteId}/subjects`, { signal });
+}
+
+/** Список преподавателей предмета + `total` из `X-Total-Count` (пагинация). */
+export function getTreeSubjectTeachers(
+  subjectId: number | string,
+  params: TreeSubjectTeachersQuery = {},
+  signal?: AbortSignal,
+): Promise<{ items: TreeTeacher[]; total: number | null }> {
+  return requestWithTotal<TreeTeacher[]>(
+    `/tree/subjects/${subjectId}/teachers${toQuery({ ...params })}`,
+    { signal },
+  ).then(({ data, total }) => ({ items: data, total }));
+}
+
+export function getTeacherCard(
+  id: number | string,
+  params: { subject_id?: number | string | null } = {},
+  signal?: AbortSignal,
+): Promise<TeacherCard> {
+  return request<TeacherCard>(`/tree/teachers/${id}/card${toQuery({ ...params })}`, { signal });
+}
+
+export function getTeacherMaterials(
+  id: number | string,
+  params: TeacherMaterialsQuery = {},
+  signal?: AbortSignal,
+): Promise<TeacherMaterialsPage> {
+  return request<TeacherMaterialsPage>(
+    `/tree/teachers/${id}/materials${toQuery({ ...params })}`,
+    { signal },
+  );
+}
+
+// --- Преподаватели ----------------------------------------------------------
+
+export function getTeacherList(
+  params: TeacherQuery = {},
+  signal?: AbortSignal,
+): Promise<TeacherListPage> {
+  return request<TeacherListPage>(`/teachers${toQuery({ ...params })}`, { signal });
 }
 
 // --- Форум ------------------------------------------------------------------

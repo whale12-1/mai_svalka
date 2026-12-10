@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import re
 
 import httpx
 from sqlalchemy import text
@@ -164,6 +165,99 @@ def check_materials(smoke: Smoke) -> None:
     smoke.expect("/materials", params={"page_size": 1000}, status=422)
     smoke.expect("/materials/999999", status=404)
 
+    # Умный русский поиск: студенческие сокращения расширяются до основ слов.
+    for query, hint in (("методичка", "Методические указания"), ("лаба", "лабораторн")):
+        found = smoke.expect("/materials", params={"q": query})
+        if found is None:
+            continue
+        total = found.json().get("total", 0)
+        smoke.check(total >= 1, f"/materials?q={query}: total={total}, ожидали >=1 ({hint})")
+
+
+def check_material_details(smoke: Smoke) -> None:
+    """Регресс: `GET /materials/{id}` отдавал 500 (MissingGreenlet на `updated_at`)."""
+    checked: set[int] = set()
+    for status in ("ready", "failed"):
+        response = smoke.expect("/materials", params={"status": status, "page_size": 5})
+        if response is None:
+            continue
+        for item in response.json().get("items", [])[:5]:
+            material_id = int(item["id"])
+            if material_id in checked:
+                continue
+            checked.add(material_id)
+            detail = smoke.expect(f"/materials/{material_id}")
+            if detail is None:
+                continue
+            body = detail.json()
+            smoke.check(
+                isinstance(body.get("files"), list),
+                f"/materials/{material_id}: поле files не список",
+            )
+            smoke.check(
+                isinstance(body.get("updated_at"), str),
+                f"/materials/{material_id}: нет updated_at",
+            )
+    smoke.check(bool(checked), "GET /materials: не удалось набрать материалы для /{id}")
+
+
+def check_directories(smoke: Smoke) -> None:
+    """Каскадные справочники: предметы по институту + все преподаватели А–Я."""
+    sample = smoke.expect("/tree/institutes")
+    institute_id = None
+    if sample is not None and sample.json():
+        institute_id = sample.json()[0]["id"]
+
+    if institute_id is not None:
+        response = smoke.expect("/directory/subjects", params={"institute_id": institute_id})
+        if response is not None:
+            smoke.check(
+                isinstance(response.json(), list),
+                "/directory/subjects?institute_id: не список",
+            )
+        smoke.expect("/directory/subjects", params={"institute_id": 999999}, status=404)
+
+    response = smoke.expect("/directory/teachers", params={"limit": 500})
+    if response is not None:
+        body = response.json()
+        items = body.get("items", [])
+        total = body.get("total", 0)
+        smoke.check(total > 200, f"/directory/teachers: total={total}, ожидали > 200")
+        smoke.check(
+            len(items) == total,
+            f"/directory/teachers: items={len(items)} != total={total} (список обрезан)",
+        )
+        names = [item["full_name"] for item in items]
+        # Сортировка в Postgres идёт по локали ru_RU: регистр и ё не влияют, а пробел
+        # считается второстепенным символом (space-ignorable). Поэтому сравниваем
+        # нормализованные строки без пробелов, а не `sorted(names)`.
+        def name_key(value: str) -> str:
+            normalized = value.casefold().replace("ё", "е")
+            return re.sub(r"[^a-zа-я0-9]", "", normalized)
+
+        if names:
+            smoke.check(
+                names[0] == min(names, key=name_key),
+                f"/directory/teachers: первый в списке {names[0]!r} — не алфавитный минимум",
+            )
+            smoke.check(
+                names[-1] == max(names, key=name_key),
+                f"/directory/teachers: последний {names[-1]!r} — список обрезан до «Я»?",
+            )
+        if items:
+            print(f"INFO /directory/teachers: последний в списке — {items[-1]['full_name']}")
+
+    response = smoke.expect("/teachers", params={"institute_id": 3, "page_size": 500})
+    if response is not None:
+        body = response.json()
+        items = body.get("items", [])
+        smoke.check(
+            len(items) == body.get("total"),
+            f"/teachers?page_size=500: items={len(items)} != total={body.get('total')}",
+        )
+        if items:
+            print(f"INFO /teachers?institute_id=3: последний — {items[-1]['full_name']}")
+
 
 def check_download(smoke: Smoke, file_row) -> None:
     if file_row is None:
@@ -288,6 +382,8 @@ async def main(argv: list[str] | None = None) -> int:
         check_openapi(smoke)
         check_tree(smoke)
         check_materials(smoke)
+        check_material_details(smoke)
+        check_directories(smoke)
         check_download(smoke, file_row)
         check_search(smoke)
         check_cors(smoke)

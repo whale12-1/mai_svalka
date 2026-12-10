@@ -37,7 +37,8 @@ class MaterialListOut(BaseModel):
     id: int
     title: str
     teacher: str = ""
-    discipline: str
+    # Дисциплина может быть NULL в БД (материал без предмета) — не 500 на /search.
+    discipline: str | None = None
     type: str
     tags: list[str]
     score: int

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search } from "lucide-react";
 import {
@@ -10,7 +10,7 @@ import {
   type MaterialListItem,
   type Subject,
 } from "../api";
-import { MATERIAL_TYPE_OPTIONS } from "../lib/labels";
+import { MATERIAL_TYPE_OPTIONS, instituteLabel } from "../lib/labels";
 import MaterialCard from "../components/MaterialCard";
 import { MaterialListSkeleton } from "../components/Skeleton";
 import { useToast } from "../components/ToastProvider";
@@ -45,24 +45,52 @@ export default function LibraryPage() {
     setQueryInput(q);
   }, [q]);
 
-  // Справочники для фильтров — один запрос на монтирование.
+  // Институты — один раз на монтирование.
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all([
-      getInstitutes(controller.signal),
-      getSubjects({ limit: 500 }, controller.signal),
-    ])
-      .then(([instituteList, subjectList]) => {
-        setInstitutes(instituteList);
-        setSubjects(subjectList);
-      })
+    getInstitutes(controller.signal)
+      .then(setInstitutes)
       .catch((requestError) => {
         if (!isAbortError(requestError)) {
-          console.warn("[library] справочники недоступны", requestError);
+          console.warn("[library] справочник институтов недоступен", requestError);
         }
       });
     return () => controller.abort();
   }, []);
+
+  // Предметы — каскадом от выбранного института (иначе список глобальный).
+  const subjectIdRef = useRef(subjectId);
+  subjectIdRef.current = subjectId;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getSubjects(
+      { limit: 500, institute_id: instituteId || undefined },
+      controller.signal,
+    )
+      .then((subjectList) => {
+        setSubjects(subjectList);
+        // Если выбранный предмет не входит в новый институт — сбрасываем фильтр.
+        const selected = subjectIdRef.current;
+        if (selected && !subjectList.some((subject) => String(subject.id) === selected)) {
+          setSearchParams(
+            (prev) => {
+              const next = new URLSearchParams(prev);
+              next.delete("subject_id");
+              next.delete("page");
+              return next;
+            },
+            { replace: true },
+          );
+        }
+      })
+      .catch((requestError) => {
+        if (!isAbortError(requestError)) {
+          console.warn("[library] справочник предметов недоступен", requestError);
+        }
+      });
+    return () => controller.abort();
+  }, [instituteId, setSearchParams]);
 
   // Каталог: фильтры и страница берутся из URL, старый список не сбрасывается.
   useEffect(() => {
@@ -182,8 +210,8 @@ export default function LibraryPage() {
             >
               <option value="">Все институты</option>
               {institutes.map((institute) => (
-                <option key={institute.id} value={institute.id}>
-                  №{institute.number} · {institute.short_name || institute.name}
+                <option key={institute.id} value={institute.id} title={institute.name}>
+                  {instituteLabel(institute)}
                 </option>
               ))}
             </select>
@@ -198,7 +226,9 @@ export default function LibraryPage() {
               onChange={(event) => updateParams({ subject_id: event.target.value || null })}
               className="tech-input"
             >
-              <option value="">Все предметы</option>
+              <option value="">
+                Все предметы{subjects.length > 0 ? ` (${subjects.length})` : ""}
+              </option>
               {subjects.map((subject) => (
                 <option key={subject.id} value={subject.id}>
                   {subject.canonical_name}

@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, ExternalLink, FileText, Search, Sparkles, UserRound } from "lucide-react";
+import { ArrowRight, Search, Sparkles } from "lucide-react";
 import {
   askAi,
   getMaterials,
@@ -17,6 +17,14 @@ import {
 } from "../api";
 import { AiAnswerSkeleton, MaterialListSkeleton } from "./Skeleton";
 import MaterialCard from "./MaterialCard";
+import {
+  ContextBadges,
+  KnowledgeArticleChips,
+  ProviderBadge,
+  RichText,
+  SourceChips,
+  TeacherChips,
+} from "./AiAnswer";
 import { useToast } from "./ToastProvider";
 
 export type AiWidgetMode = "files" | "ai";
@@ -33,55 +41,6 @@ const EXAMPLES = [
   "Лабораторные работы по физике, часть 1",
   "Паттерны проектирования сложных систем",
 ];
-
-const PROVIDER_LABELS: Record<string, string> = {
-  deepseek: "DeepSeek",
-  gigachat: "GigaChat",
-};
-
-function providerLabel(provider: string | null): string | null {
-  if (!provider) return null;
-  return PROVIDER_LABELS[provider.toLowerCase()] ?? provider;
-}
-
-/** Абзацы и простые списки из текста ответа (без markdown-парсера). */
-function AnswerText({ text }: { text: string }) {
-  const blocks = text
-    .split(/\n{2,}/)
-    .map((block) => block.trim())
-    .filter(Boolean);
-
-  if (blocks.length === 0) return null;
-
-  return (
-    <div className="space-y-3 text-sm leading-relaxed text-ink">
-      {blocks.map((block, blockIndex) => {
-        const lines = block
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean);
-        const isList =
-          lines.length > 0 && lines.every((line) => /^([-*•]|\d+[.)])\s+/.test(line));
-
-        if (isList) {
-          return (
-            <ul key={blockIndex} className="list-disc space-y-1 pl-5 marker:text-cyan">
-              {lines.map((line, lineIndex) => (
-                <li key={lineIndex}>{line.replace(/^([-*•]|\d+[.)])\s+/, "")}</li>
-              ))}
-            </ul>
-          );
-        }
-
-        return (
-          <p key={blockIndex} className="whitespace-pre-wrap">
-            {block}
-          </p>
-        );
-      })}
-    </div>
-  );
-}
 
 export interface AiSearchWidgetProps {
   /** id для anchor-ссылок. */
@@ -187,7 +146,6 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
       void run(example, "ai");
     };
 
-    const provider = providerLabel(answer?.llm_provider ?? null);
     const showEmptyState =
       !loading && searched && (mode === "ai" ? !answer : items.length === 0);
 
@@ -303,72 +261,27 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                   <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ai">
                     AI RESPONSE
                   </span>
-                  {provider && (
-                    <span className="tech-badge border-ai/40 bg-ai/10 text-ai">{provider}</span>
-                  )}
+                  <ProviderBadge provider={answer.llm_provider} />
                 </div>
 
                 <div className="space-y-5 px-4 py-4">
-                  <AnswerText text={answer.answer} />
+                  <ContextBadges
+                    applied={answer.applied_context}
+                    fallback={answer.context_fallback}
+                  />
+                  <RichText text={answer.answer} />
 
-                  {answer.sources.length > 0 && (
-                    <div>
-                      <p className="tech-kicker mb-2">Источники</p>
-                      <div className="flex flex-wrap gap-2">
-                        {answer.sources.map((source) => (
-                          <span
-                            key={source}
-                            className="tech-badge max-w-full border-line bg-surface-2 text-ink-muted"
-                          >
-                            <FileText size={12} />
-                            <span className="truncate normal-case">{source}</span>
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <SourceChips items={answer.source_items} titles={answer.sources} />
+                  <KnowledgeArticleChips articles={answer.knowledge_articles} />
+                  <TeacherChips teachers={answer.teachers} />
 
-                  {answer.knowledge_articles.length > 0 && (
-                    <div>
-                      <p className="tech-kicker mb-2">Статьи базы знаний</p>
-                      <div className="flex flex-wrap gap-2">
-                        {answer.knowledge_articles.map((article) => (
-                          <a
-                            key={article.id}
-                            href={article.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="tech-badge border-line bg-surface-2 text-ink-muted transition-colors hover:border-cyan/50 hover:text-cyan"
-                          >
-                            <ExternalLink size={11} />
-                            <span className="truncate normal-case">{article.title}</span>
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {answer.teachers.length > 0 && (
-                    <div>
-                      <p className="tech-kicker mb-2">Найденные преподаватели</p>
-                      <div className="flex flex-wrap gap-2">
-                        {answer.teachers.map((teacher) => (
-                          <span
-                            key={teacher.id}
-                            className="tech-badge border-line bg-surface-2 text-ink"
-                          >
-                            <UserRound size={12} className="text-cyan" />
-                            <span className="normal-case">{teacher.full_name}</span>
-                            {teacher.aliases.length > 0 && (
-                              <span className="text-ink-dim normal-case">
-                                · {teacher.aliases.join(", ")}
-                              </span>
-                            )}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <Link
+                    to="/ai"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-ai transition-colors hover:text-ink"
+                  >
+                    Открыть полный ИИ-ассистент
+                    <ArrowRight size={13} />
+                  </Link>
                 </div>
               </div>
             )}

@@ -28,6 +28,10 @@ router = APIRouter(prefix="/search", tags=["search"])
 # Инициализируем клиент Redis (он будет переиспользоваться)
 redis_client = redis.from_url(settings.redis_url, decode_responses=True)
 
+# Версия формата ответа `/search/ai` в ключе кэша: старые записи без новых полей
+# (`source_items`, `department_code`) и с прежним промптом больше не отдаются.
+AI_ANSWER_CACHE_VERSION = "v3"
+
 
 async def materials_version(db: AsyncSession) -> str:
     """Лёгкая версия готовых материалов для инвалидации кэша `/search/ai`.
@@ -46,6 +50,41 @@ async def materials_version(db: AsyncSession) -> str:
         )
     ).one()
     return f"{row.cnt}:{int(row.ts.timestamp())}"
+
+def _teachers_payload(dossiers: list[dict]) -> list[dict]:
+    """Преподаватели в ответе ИИ: id/ФИО/прозвища + код кафедры (кликабельные чипсы)."""
+    return [
+        {
+            "id": t["id"],
+            "full_name": t["full_name"],
+            "aliases": t.get("aliases", []),
+            "department_code": t.get("department_code"),
+        }
+        for t in dossiers
+    ]
+
+
+def _sources_payload(rows: list) -> tuple[list[str], list[dict]]:
+    """Упорядоченная дедупликация источников: `sources` (названия) + `source_items` (id).
+
+    Раньше `sources = list({...})` отдавал случайный порядок, а id материала
+    вообще не было — плашки источников нельзя было сделать ссылками на `/m/:id`.
+    """
+    sources: list[str] = []
+    source_items: list[dict] = []
+    seen_titles: set[str] = set()
+    seen_ids: set[int] = set()
+    for row in rows:
+        title = row.title
+        if title and title not in seen_titles:
+            seen_titles.add(title)
+            sources.append(title)
+        material_id = getattr(row, "material_id", None)
+        if material_id is not None and int(material_id) not in seen_ids:
+            seen_ids.add(int(material_id))
+            source_items.append({"id": int(material_id), "title": title})
+    return sources, source_items
+
 
 @router.get("", response_model=SearchResponse)
 async def search(
@@ -189,7 +228,8 @@ async def ai_search(
 
     # 1. ПРОВЕРКА КЭША REDIS (ключ включает фильтры дерева и версию досье)
     cache_key = (
-        f"ai_answer:{hashlib.md5(q.lower().encode()).hexdigest()}:{requested.key()}"
+        f"ai_answer:{AI_ANSWER_CACHE_VERSION}:"
+        f"{hashlib.md5(q.lower().encode()).hexdigest()}:{requested.key()}"
     )
     # Библиотека (готовые материалы) и досье — обе версии в ключе: индексация
     # нового PDF или правка досье сразу инвалидируют ответ, а не через 24 часа.
@@ -244,10 +284,8 @@ async def ai_search(
         return {
             "answer": "В базе нет информации по этому запросу.",
             "sources": [],
-            "teachers": [
-                {"id": t["id"], "full_name": t["full_name"], "aliases": t.get("aliases", [])}
-                for t in teachers_ctx
-            ],
+            "source_items": [],
+            "teachers": _teachers_payload(teachers_ctx),
             "knowledge_articles": [
                 {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
             ],
@@ -259,18 +297,30 @@ async def ai_search(
         }
 
     # 4. МАГИЯ РЕРАНКЕРА (только если в библиотеке есть чанки)
+    top_rows: list = []
+    accepted_rows: list[tuple] = []
     if rows:
         pairs = [[q, r.content] for r in rows]
         rerank_scores = await asyncio.to_thread(reranker_model.predict, pairs)
         reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
 
-        # Берем ТОП-3 (исправлен баг, раньше было 5)
-        top_rows = [item[0] for item in reranked_rows[:3]]
-        print(f"DEBUG: Реранкер отобрал 3 лучших куска из {len(rows)} кандидатов.")
+        # Порог релевантности: без него на вопрос без совпадений в документах
+        # («Кто такой светлый джедай?») в источники попадал случайный PDF по физике.
+        threshold = float(settings.ai_rerank_min_score)
+        accepted_rows = [
+            (row, float(score)) for row, score in reranked_rows if float(score) >= threshold
+        ]
+        dropped = len(reranked_rows) - len(accepted_rows)
+        if dropped:
+            print(f"DEBUG: реранк отбросил {dropped} чанков ниже порога {threshold}")
+
+        # Берем ТОП-3 релевантных (исправлен баг, раньше было 5)
+        top_rows = [row for row, _score in accepted_rows[:3]]
+        print(
+            f"DEBUG: Реранкер отобрал {len(top_rows)} кусков из {len(rows)} кандидатов."
+        )
     else:
         # Чанков нет, но есть досье/статьи: отвечаем по ним, без реранкера.
-        reranked_rows = []
-        top_rows = []
         print("DEBUG: чанков в библиотеке нет — отвечаем по досье преподавателей и статьям.")
 
     # 5. Формируем контекст и отправляем в GigaChat
@@ -284,18 +334,17 @@ async def ai_search(
 
     teacher_ctx = build_teacher_context(teachers_ctx)
     answer = await ask_gigachat(q, context_chunks, extra_instructions=teacher_ctx or None)
-    sources = list({r.title for r in top_rows})
-    
+    sources, source_items = _sources_payload(top_rows)
+
     result = {
         "answer": answer,
         # Какой провайдер реально ответил в ЭТОМ запросе (contextvars — без гонки
         # между параллельными /search/ai): "deepseek" | "gigachat" | None.
         "llm_provider": provider_used(),
         "sources": sources,
-        "teachers": [
-            {"id": t["id"], "full_name": t["full_name"], "aliases": t.get("aliases", [])}
-            for t in teachers_ctx
-        ],
+        # Аддитивно: те же источники, но с id материала → кликабельные ссылки на /m/:id.
+        "source_items": source_items,
+        "teachers": _teachers_payload(teachers_ctx),
         "knowledge_articles": [
             {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
         ],
@@ -307,7 +356,7 @@ async def ai_search(
             {
                 "rerank_score": round(float(score), 4), 
                 "text": r.content[:300]
-            } for r, score in reranked_rows[:3]
+            } for r, score in accepted_rows[:3]
         ] if settings.ai_debug_context else []
     }
 

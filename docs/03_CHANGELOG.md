@@ -1,5 +1,84 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — Фаза 4.2.1: багфикс по живым скринам (500 на `/materials/{id}`, каскадные справочники, умный поиск, промпт ИИ)
+
+Ветка: `feature/scraper`. Миграций нет. `docker compose restart backend frontend`
+(образы не пересобирались, `.env`/`hf_cache`/`worker`/`scraper` не тронуты).
+
+### 1. Backend
+| Файл | Что именно |
+|---|---|
+| `backend/app/routers/materials.py` | **500 на `GET /materials/{id}` устранён**: ответ собирался ПОСЛЕ `UPDATE materials SET views=views+1`, а ORM-UPDATE помечает `updated_at` устаревшим (`onupdate=func.now()`), и ленивая догрузка атрибута в `AsyncSession` падала с `sqlalchemy.exc.MissingGreenlet` (в трейсбеке — `_to_out` → `pool.connect` → `_do_ping_w_event`). Теперь `payload = _to_out(m)` строится до инкремента, а `payload.views += 1` — после; в `download_file` `mime_type` читается до `commit()`. **Умный поиск `q`**: ILIKE по title/description/discipline/teacher + ILIKE по каждому слову отдельно + русский FTS (`search_tsv` и `to_tsvector(title+description+discipline+teacher)`) по OR-запросу с расширением студенческих сокращений `QUERY_SYNONYMS` (`методичк→методическ`, `лаб→лабораторн`, `курсач→курсов`, `домашк→домашн`, `лекц→лекци`, `шпор→билет`). `plainto_tsquery` не подошёл: он склеивает термы через AND |
+| `backend/app/routers/directory.py` | `GET /directory/subjects`: новый `institute_id` (кафедры института ИЛИ его материалы, 404 на неизвестный институт). Новый `GET /directory/teachers` (`institute_id`, `subject_id`, `q`, `limit`) → `{items:[{id, full_name, department_code, institute_id, institute_number}], total}` — все преподаватели А–Я без обрезки на 200 записях |
+| `backend/app/routers/teachers.py` | новый `subject_id` (кафедра предмета / материалы / `subjects_json`), `page_size` до **500** |
+| `backend/app/services/teacher_search.py` | **новый**: `subject_teacher_condition(subject)` — единое условие «преподаватель относится к предмету» для `/teachers` и `/directory/teachers` |
+| `backend/app/routers/tree.py` | `GET /tree/teachers/{id}/card` → `subjects: list[str]` (предметы кафедры + дисциплины материалов преподавателя) |
+| `backend/app/ai_service.py` | системный промпт: оговорка «В загруженных материалах нет ответа на этот вопрос…» используется **только если досье НЕ передано**; при наличии досье модель отвечает сразу по нему |
+| `backend/app/routers/search.py` | ключ кэша `/search/ai` → `ai_answer:v3:` (старые ответы с прежним промптом не отдаются) |
+| `backend/app/schemas_knowledge.py` | `TeacherDirectoryOut`, `TeacherDirectoryPageOut`, `TeacherCardOut.subjects` |
+| `backend/tests/test_api_smoke.py` | регресс: `GET /materials/{id}` по материалам в статусах `ready` и `failed` (было 500); `/materials?q=методичка` и `?q=лаба` → `total >= 1`; `/directory/subjects?institute_id` (+404); `/directory/teachers` — `total > 200`, `items == total`, алфавитный минимум/максимум (сравнение с учётом коллации ru_RU: space-ignorable, ё≈е); `/teachers?institute_id=3&page_size=500` |
+
+### 2. Frontend
+| Файл | Что именно |
+|---|---|
+| `frontend/vite.config.ts` | `server.watch: { usePolling: true, interval: 500 }` — на Windows + Docker bind-mount HMR больше не теряет правки `.tsx`/конфигов |
+| `frontend/src/App.tsx`, `frontend/src/index.css` | шапка без системного скроллбара: класс `.no-scrollbar` (`scrollbar-width:none`, `::-webkit-scrollbar{display:none}`), `overflow-y-hidden` + `md:overflow-visible` — стрелки ▲▼ рядом с «Форумом» больше не появляются |
+| `frontend/src/api.ts` | `getDirectoryTeachers()`, типы `DirectoryTeacher`/`DirectoryTeachersPage`, `SubjectQuery.institute_id`, `TeacherQuery.subject_id`, `TeacherCard.subjects` |
+| `frontend/src/pages/AiAssistantPage.tsx` | каскад: институт → предметы (`/directory/subjects?institute_id=`) и преподаватели (`/directory/teachers?institute_id=&subject_id=`, все А–Я); смена института сбрасывает предмет/преподавателя, смена предмета — преподавателя; счётчики в опциях: `Любой (288)` → `Любой (237)` → `Любой (12)` |
+| `frontend/src/pages/LibraryPage.tsx` | предметы каскадом от института (`institute_id`), при несоответствии выбранный предмет сбрасывается; в опции — количество |
+| `frontend/src/pages/TeachersPage.tsx` | новый каскадный селект «Предмет» (`subject_id` в URL и в `GET /teachers`), сброс предмета при смене института |
+| `frontend/src/pages/TeacherDetailPage.tsx` | «Быстрые вопросы к ИИ» — с заглавной буквы и полным ФИО: «Как лучше подготовиться к сдаче у преподавателя …?», «На что обращает внимание … на экзамене?», «Какие особенности и советы по преподавателю …?»; чипсы предметов и название кафедры под шапкой; нулевые строки сводки (`Типов материалов`, `Отзывов`, `Материалов`) скрыты |
+
+### 3. Факты из БД (read-only)
+| Проверка | Результат |
+|---|---|
+| преподаватели по маске `чеч%` / алиасы | **2 записи**: `id=41` Чечиков Юрий Борисович и `id=319` Чечиков А.Б. (кафедра 14), `aliases = []` у обоих — прозвища «чеча» в БД сейчас **нет** (тест `test_teacher_detect` восстанавливает алиасы после прогона) |
+| `teacher_reviews` | колонки `subject` **нет** (id, teacher_id, source_id, source_url, raw_text, rating, review_date, review_hash, created_at) → предмет из отзывов не извлекается |
+| предметы преподавателя в карточке | `subjects` = предметы кафедры (`subjects.department_id`) + дисциплины его материалов; у Афонина (кафедра 305) предметов нет — карточка показывает название кафедры |
+
+## 2026-12-10 — Фаза 4.2: фиксы RAG, дерево МАИ, каталог и карточка преподавателя, ИИ-ассистент
+
+Ветка: `feature/scraper`. Миграций нет (все новые поля вычисляемые). Контейнеры не пересоздавались:
+только `docker compose restart backend` после бэкенд-правок. `.env`, `hf_cache`, `worker`,
+`scraper`, `docker-compose.yml` **не изменялись**; `frontend/tailwind.config.js` не менялся.
+
+### 1. Бэкенд: баг «Кто такой светлый джедай?» (RAG + детект прозвищ)
+| Файл | Что именно |
+|---|---|
+| `backend/app/services/teacher_context.py` | **причина бага**: `normalize_token()` вырезал пробел, поэтому многословное прозвище из БД (`["светлый джедай"]`, Афонин id=26) индексировалось «склеенным» ключом `светлыйджедай`, которого в вопросе нет. Добавлены `alias_words()`, `phrase_word_keys()`, отдельный список `_ALIAS_PHRASES` (ключи каждого слова → преподаватель) и позиционное сравнение окон 2–3 слов в `detect_teachers()`. `nickname_forms()` теперь склоняет слова на `й` (`джедай → джедая/джедаю/джедаем/джедае/джедаи`) |
+| `backend/app/services/chunk_filters.py` | в оба SQL (со `scope` и без) добавлен `m.id AS material_id` — нужен для `source_items` |
+| `backend/app/routers/search.py` | **порог реранка** `AI_RERANK_MIN_SCORE` (по умолчанию `0.30`): чанки ниже порога не попадают в `sources`/`source_items` (раньше на вопрос без совпадений в документах в источники шёл случайный PDF по физике); упорядоченная дедупликация `sources` (было `list({...})` — случайный порядок); новое поле `source_items: [{id, title}]`; `department_code` в каждом элементе `teachers`; `_sources_payload()`/`_teachers_payload()`; ключ кэша `ai_answer:v2:…` (старые ответы без новых полей не отдаются) |
+| `backend/app/config.py`, `.env.example` | новая настройка `AI_RERANK_MIN_SCORE=0.30` (безопасный дефолт в коде; локальный `.env` не менялся) |
+| `backend/app/schemas.py` | `MaterialListOut.discipline: str \| None = None` — `/search` больше не падает 500 на материале без дисциплины |
+| `backend/tests/test_teacher_detect.py` | регресс: фразовые прозвища (`Кто такой светлый джедай?`, падежи «светлого джедая/светлому джедаю»), негативы («светлый день», «звёздные войны джедаи»), юнит-проверки `nickname_forms('джедай')`, `alias_words`, `phrase_word_keys` |
+| `backend/tests/test_chunk_filters.py` | в обязательные фрагменты SQL добавлен `m.id AS material_id` |
+
+### 2. Бэкенд: аддитивные поля под новые экраны
+| Файл | Что именно |
+|---|---|
+| `backend/app/schemas_knowledge.py` | `TeacherBriefOut.institute_number`; `TeacherNodeOut.has_profile`; `TeacherCardOut.profile_updated_at`; `SubjectNodeOut.department_code` и `SubjectNodeOut.department_teachers_count` |
+| `backend/app/routers/teachers.py` | `GET /teachers`: новые `institute_id`, `has_profile` (раньше молча игнорировались), поиск `q` по `aliases` (`CAST(aliases AS text) ILIKE` — кириллица находится), `institute_number` в каждом элементе |
+| `backend/app/routers/tree.py` | `GET /tree/institutes/{id}/subjects`: `department_code` + `department_teachers_count` (CTE `dept_teach`); `GET /tree/subjects/{id}/teachers`: `has_profile`; `GET /tree/teachers/{id}/card`: `profile_updated_at` |
+
+
+### 3. Фронтенд: новые экраны и навигация
+| Файл | Что именно |
+|---|---|
+| `frontend/src/api.ts` | `fetchApi()`/`requestWithTotal()` (чтение `X-Total-Count`), типы `TreeSubject/TreeTeacher/TeacherListItem/TeacherCard/TeacherMaterialsPage/AiSourceItem/MaterialCardItem`, `MaterialListItem.discipline: string \| null`, `AiTeacherRef.department_code`, `AiSearchResponse.source_items`, методы `getTreeSubjects/getTreeSubjectTeachers/getTeacherCard/getTeacherMaterials/getTeacherList` |
+| `frontend/src/lib/labels.ts` | `instituteLabel()` (`№3 · Полное название` с усечением), `initials()`, `reviewSourceMeta()` (mai-sten/studzona/домен), `strictnessMeta()` (шкала 1–10: ≤4 emerald, 5–7 amber, ≥8 red), `textParagraphs()` |
+| `frontend/src/components/AiAnswer.tsx` | **новый**: `RichText` (абзацы/списки/`**bold**`/`###`, без markdown-библиотек), `SourceChips` (`source_items` → `/m/:id`), `TeacherChips` (`teachers` → `/teachers/:id` + `Каф. code`), `KnowledgeArticleChips`, `ProviderBadge`, `ContextBadges` (`applied_context` + `context_fallback`) |
+| `frontend/src/components/TeacherCard.tsx` | **новый**: аватар-инициалы `bg-[#0B172B] border-mai/30`, ФИО + степень, бейджи `Каф./Институт №`, ≤2 прозвища-чипса, статус `ИИ-досье готово`/`Без досье`, отзывы, переход в `/teachers/:id` |
+| `frontend/src/pages/TreePage.tsx` | **новый**: 3 уровня с URL-синхронизацией (`?institute_id=&subject_id=&page=`), хлебные крошки, 12 институтов (`border-t-2`, телеметрия Кафедр/Преподавателей/Материалов), предметы института (`department_code`, счётчики, ссылки в библиотеку), преподаватели предмета (`TeacherCard` + пагинация по `X-Total-Count`) |
+| `frontend/src/pages/TeachersPage.tsx` | **новый**: `GET /teachers` с фильтрами в URL (`q/institute_id/has_profile/page`), placeholder «светлый джедай», селект `№N · Полное название`, тумблер «С ИИ-досье», сетка 2/1 колонки |
+| `frontend/src/pages/TeacherDetailPage.tsx` | **новый** (флагман): шапка `tech-panel` с крошками/аватаром/бейджами/прозвищами и кнопками «✨ Спросить ИИ о преподавателе» (`/ai?teacher_id=`) и «Профиль на mai.ru ↗»; блок **AI DOSSIER** (`teaching_style`, шкала `strictness_score`, «Требования и стиль», «Советы к зачёту и экзамену»; `ai_assistant_instructions` намеренно не выводится); вкладки материалов (`/tree/teachers/{id}/materials`) с empty-state `+ Загрузить материал для этого преподавателя` (`/upload?teacher=`); лента отзывов с бейджами источника и «Показать ещё»; sticky-сайдбар «Быстрая сводка» + 3 быстрых вопроса → `/ai?teacher_id=&q=` |
+| `frontend/src/pages/AiAssistantPage.tsx` | **новый**: «Параметры миссии» (институт/предмет/преподаватель/тип + чипсы с `×`), история в `sessionStorage` (`mai_ai_history_v2`) и «Очистить историю», 4 стартовых чипса (включая «Кто такой светлый джедай?» и «Как лучше подготовиться к сдаче у Афонина?»), карточка `AI RESPONSE` с кликабельными источниками/преподавателями, закреплённая строка ввода (`Enter — отправить`), автозапуск по `?q=` |
+| `frontend/src/App.tsx` | 6 пунктов навигации (`Главная · Дерево МАИ · Преподаватели · Библиотека · ИИ-поиск · Форум`) + `+ Загрузить`, горизонтальный скролл пунктов на мобильных, роуты `/tree`, `/teachers`, `/teachers/:id`, `/ai` |
+| `frontend/src/pages/HomePage.tsx` | 4 карточки-входа (Дерево МАИ, Преподаватели и досье, Библиотека, Форум), фолбэк счётчиков `288` |
+| `frontend/src/pages/ForumPage.tsx` | баннер-мост при активном разделе «Преподаватели»: «Ищете досье и отзывы? В базе уже N преподавателей МАИ → Открыть каталог» (N из `/tree/institutes`) |
+| `frontend/src/pages/LibraryPage.tsx`, `frontend/src/pages/UploadPage.tsx` | селекты институтов: `№{number} · {name}` через `instituteLabel()` (было `№1 · И1`); `UploadPage` читает `?teacher=` для предзаполнения |
+| `frontend/src/components/MaterialCard.tsx` | бейдж авторов: `truncate max-w-[260px]` + `title={teacher}`; тип пропса расширен до `MaterialCardItem` (карточка работает и с материалами преподавателя) |
+| `frontend/src/components/AiSearchWidget.tsx` | локальный `AnswerText` заменён общим `AiAnswer` (кликабельные `source_items` → `/m/:id` и `teachers` → `/teachers/:id` с кодом кафедры), добавлены `ContextBadges` и ссылка «Открыть полный ИИ-ассистент» |
+
 ## 2026-12-10 — Фаза 4.1: дизайн-система «MAI Aerospace UI», фикс багов, новые экраны (frontend)
 
 Ветка: `feature/scraper`. Бэкенд, БД, `.env`, `worker`, `scraper` и `docker-compose.yml` **не изменялись**

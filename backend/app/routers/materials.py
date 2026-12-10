@@ -8,6 +8,8 @@
 * `PATCH`/`reprocess` закрыты `require_admin` (раньше править мог кто угодно);
 * переиндексация ставит в очередь любой поддерживаемый формат, а не только PDF.
 """
+import re
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -32,6 +34,42 @@ router = APIRouter(prefix="/materials", tags=["materials"])
 STATUSES = ("processing", "ready", "failed")
 #: Единственный MIME, который отдаём `inline` (PDF читается в браузере).
 INLINE_MIME = "application/pdf"
+
+# Студенческие сокращения → основы слов для русского FTS.
+# «методичка» в базе не встречается, а «Методические указания…» — да: без
+# расширения запроса `plainto_tsquery('russian', 'методичка')` не находит ничего.
+QUERY_SYNONYMS: dict[str, str] = {
+    "методичк": "методическ",
+    "методич": "методическ",
+    "лаба": "лабораторн",
+    "лабы": "лабораторн",
+    "лабе": "лабораторн",
+    "лабу": "лабораторн",
+    "лаб": "лабораторн",
+    "лабораторк": "лабораторн",
+    "курсач": "курсов",
+    "курсовик": "курсов",
+    "курсов": "курсов",
+    "домашк": "домашн",
+    "домашн": "домашн",
+    "дз": "домашн",
+    "лекц": "лекци",
+    "лекция": "лекци",
+    "лекции": "лекци",
+    "шпор": "билет",
+    "билеты": "билет",
+}
+
+
+def _expand_query_terms(raw: str) -> list[str]:
+    """Дополнительные основы для FTS: «методичка» → «методическ», «лаба» → «лабораторн»."""
+    words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))
+    extra: list[str] = []
+    for word in words:
+        for stem, token in QUERY_SYNONYMS.items():
+            if word.startswith(stem) and token not in extra:
+                extra.append(token)
+    return extra
 
 
 class MaterialUpdate(BaseModel):
@@ -178,15 +216,46 @@ async def list_materials(
     if course is not None:
         stmt = stmt.where(Material.course == course)
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
-        stmt = stmt.where(
-            or_(
-                Material.title.ilike(pattern),
-                Material.description.ilike(pattern),
-                Material.teacher.ilike(pattern),
-                Material.discipline.ilike(pattern),
+        raw = q.strip()
+        pattern = f"%{raw}%"
+        words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))[:8]
+
+        # 1) Кириллический ILIKE по всем текстовым полям (+ каждое слово отдельно:
+        #    «методичка физика» находит «Методические указания … по физике»).
+        like_clauses = [
+            Material.title.ilike(pattern),
+            Material.description.ilike(pattern),
+            Material.discipline.ilike(pattern),
+            Material.teacher.ilike(pattern),
+        ]
+        for word in words:
+            word_pattern = f"%{word}%"
+            like_clauses.append(Material.title.ilike(word_pattern))
+            like_clauses.append(Material.discipline.ilike(word_pattern))
+            like_clauses.append(Material.teacher.ilike(word_pattern))
+
+        # 2) Русский FTS с расширением студенческих сокращений.
+        #    ВАЖНО: `plainto_tsquery` склеивает слова через AND, поэтому «методичка»
+        #    И «методическ» одновременно никогда не совпадут. Собираем OR-запрос:
+        #    «методичка | методическ» → достаточно любого терма.
+        fts_terms = list(dict.fromkeys(words + _expand_query_terms(raw)))
+        or_clauses: list = list(like_clauses)
+        if fts_terms:
+            fts_query = " | ".join(fts_terms)
+            or_clauses.append(
+                text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(
+                    fts_q=fts_query
+                )
             )
-        )
+            or_clauses.append(
+                text(
+                    "to_tsvector('russian', coalesce(title,'') || ' ' || "
+                    "coalesce(description,'') || ' ' || coalesce(discipline,'') || ' ' || "
+                    "coalesce(teacher,'')) @@ to_tsquery('russian', :fts_doc)"
+                ).bindparams(fts_doc=fts_query)
+            )
+
+        stmt = stmt.where(or_(*or_clauses))
 
     total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
     rows = (
@@ -273,6 +342,9 @@ async def download_file(
     # PDF удобнее читать в браузере, всё остальное — скачивать.
     inline = bool(not download and (file_record.mime_type or "") == INLINE_MIME)
     headers = {"Content-Disposition": content_disposition(file_record.filename, inline=inline)}
+    # Значения из ORM читаем ДО commit: после UPDATE объект может быть помечен
+    # устаревшим, а ленивая догрузка в AsyncSession → MissingGreenlet.
+    media_type = file_record.mime_type
     try:
         content_length = response.headers.get("Content-Length")
     except Exception:  # noqa: BLE001 — у некоторых ответов нет headers
@@ -296,9 +368,7 @@ async def download_file(
     )
     await db.commit()
 
-    return StreamingResponse(
-        iter_file(), media_type=file_record.mime_type, headers=headers
-    )
+    return StreamingResponse(iter_file(), media_type=media_type, headers=headers)
 
 
 @router.get("/{mid}", response_model=MaterialOut)
@@ -309,11 +379,16 @@ async def get_material(mid: int, db: AsyncSession = Depends(get_db)):
     if not m:
         raise HTTPException(404)
 
+    # Ответ собираем ДО инкремента просмотров: ORM-UPDATE помечает `updated_at`
+    # устаревшим (onupdate=func.now()), а ленивая догрузка атрибута в AsyncSession
+    # падает с `MissingGreenlet` — из-за этого `/materials/{id}` отдавал 500.
+    payload = _to_out(m)
+
     await db.execute(update(Material).where(Material.id == mid).values(views=Material.views + 1))
     await db.commit()
 
-    m.views += 1
-    return _to_out(m)
+    payload.views += 1
+    return payload
 
 
 @router.post("/{mid}/reprocess", dependencies=[Depends(require_admin)])

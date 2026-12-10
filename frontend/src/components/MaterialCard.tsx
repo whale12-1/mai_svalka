@@ -1,15 +1,16 @@
 import { Link } from "react-router-dom";
 import { ArrowUpRight, Download, FileText } from "lucide-react";
-import type { MaterialListItem } from "../api";
+import type { MaterialCardItem } from "../api";
 import { formatDiscipline, materialStatusMeta, materialTypeMeta } from "../lib/labels";
 
-/** Единая карточка материала для главной, ИИ-виджета и `/library`. */
-export default function MaterialCard({ item }: { item: MaterialListItem }) {
+/** Единая карточка материала для главной, ИИ-виджета, `/library` и карточки преподавателя. */
+export default function MaterialCard({ item }: { item: MaterialCardItem }) {
   const type = materialTypeMeta(item.type);
   const status = materialStatusMeta(item.status);
   const discipline = formatDiscipline(item.discipline);
   const institute = (item.institute ?? "").trim();
   const teacher = (item.teacher ?? "").trim();
+  const downloads = item.downloads ?? 0;
   const showStatus = status !== null && item.status !== "ready";
 
   return (
@@ -51,14 +52,14 @@ export default function MaterialCard({ item }: { item: MaterialListItem }) {
             <span className="tech-badge border-line text-ink-dim">Курс {item.course}</span>
           ) : null}
           {teacher && (
-            <span className="tech-badge max-w-[14rem] truncate border-line text-ink-dim" title={teacher}>
-              <span className="normal-case">{teacher}</span>
+            <span className="tech-badge max-w-[260px] truncate border-line text-ink-dim" title={teacher}>
+              <span className="truncate normal-case">{teacher}</span>
             </span>
           )}
-          {item.downloads > 0 && (
+          {downloads > 0 && (
             <span className="tech-badge border-line text-ink-dim">
               <Download size={11} />
-              {item.downloads}
+              {downloads}
             </span>
           )}
         </span>

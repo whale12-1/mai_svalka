@@ -5,6 +5,13 @@
 прозвищ (`teachers.aliases`, например «чеча» → чеча/чечи/чече/чечу/чечей/чечой).
 Никаких `LIKE '%...%'` и Seq Scan на каждый запрос /search/ai.
 
+Многословные прозвища («светлый джедай») в `_SURNAME_INDEX` не попадают:
+`normalize_token()` вырезает пробел, и ключом становилось бы «светлыйджедай»,
+которого в вопросе никогда нет (реальный баг Фазы 4.1: на вопрос
+«Кто такой светлый джедай?» Афонин А.А. не находился). Для них есть отдельный
+список `_ALIAS_PHRASES`: ключи слов + преподаватель, а в вопросе сравниваются
+окна из 2–3 слов позиционно.
+
 Важно: `nickname_forms()` вызывается ТОЛЬКО при сборке индекса. На этапе
 `detect_teachers()` для слов вопроса считается лишь `{tok} ∪ surname_stems(tok)`,
 поэтому произвольные слова не порождают ложных срабатываний.
@@ -90,6 +97,10 @@ def nickname_forms(nickname: str) -> set[str]:
         return {base[: -1] + ending for ending in _NICK_ADD_FOR_A} | {base}
     if base.endswith("я"):
         return {base[: -1] + ending for ending in _NICK_ADD_FOR_YA} | {base}
+    if base.endswith("й"):
+        # «джедай» → джедая/джедаю/джедаем/джедае/джедаи (а не «джедайя»).
+        stem = base[:-1]
+        return {base} | {stem + ending for ending in ("я", "ю", "ем", "е", "и")}
     if base[-1] in "оеыиуюэ":
         # несклоняемые прозвища («шевченко», «гули»)
         return {base}
@@ -138,8 +149,36 @@ class TeacherBrief:
     aliases: list[str]
 
 
+# --- Фразовые (многословные) прозвища ---------------------------------------
+# «светлый джедай» нельзя положить в `_SURNAME_INDEX`: `normalize_token()`
+# вырезает пробел, и ключом стало бы «светлыйджедай», которого в вопросе нет.
+# Поэтому фразы храним отдельным списком (ключи слов → преподаватель) и
+# сравниваем окна из 2–3 слов вопроса позиционно.
+_MIN_PHRASE_WORD_LEN = 3
+_MAX_PHRASE_WORDS = 3
+_MAX_ALIAS_PHRASES = 300
+
+
+def alias_words(alias: str) -> list[str]:
+    """«Светлый джедай» → ['светлый', 'джедай'] (lower, ё→е, без пунктуации)."""
+    parts = re.split(r"[\s\-–—]+", str(alias).lower().replace("ё", "е"))
+    words = [normalize_token(part) for part in parts]
+    return [word for word in words if word]
+
+
+def phrase_word_keys(word: str) -> frozenset[str]:
+    """Ключи одного слова фразы: само слово + падежные формы прозвища + основы фамилии.
+
+    Вызывается ТОЛЬКО при сборке индекса (как и `nickname_forms()`), поэтому
+    генерация форм не даёт ложных срабатываний на произвольных словах вопроса.
+    """
+    return frozenset({word} | nickname_forms(word) | surname_stems(word))
+
+
 # Индекс: падежная основа фамилии / падежная форма прозвища → преподаватели.
 _SURNAME_INDEX: dict[str, list[TeacherBrief]] = {}
+# Фразовые прозвища: (ключи каждого слова, преподаватель).
+_ALIAS_PHRASES: list[tuple[tuple[frozenset[str], ...], TeacherBrief]] = []
 _INDEX_VERSION: str = ""
 _INDEX_BUILT_AT: float = 0.0
 _INDEX_TTL = 60.0
@@ -160,12 +199,12 @@ async def dossier_version(db: AsyncSession) -> str:
 
 
 async def _ensure_index(db: AsyncSession) -> None:
-    """Пересобирает `_SURNAME_INDEX` при смене версии досье (раз в TTL).
+    """Пересобирает `_SURNAME_INDEX` / `_ALIAS_PHRASES` при смене версии досье (раз в TTL).
 
     Под `asyncio.Lock` (без параллельных пересборок) и с атомарной подменой
     ссылки: читатели всегда видят консистентный снапшот, `clear()` не нужен.
     """
-    global _SURNAME_INDEX, _INDEX_VERSION, _INDEX_BUILT_AT
+    global _SURNAME_INDEX, _ALIAS_PHRASES, _INDEX_VERSION, _INDEX_BUILT_AT
 
     version = await dossier_version(db)
     if version == _INDEX_VERSION and (time.monotonic() - _INDEX_BUILT_AT) < _INDEX_TTL:
@@ -187,6 +226,7 @@ async def _ensure_index(db: AsyncSession) -> None:
         ).all()
 
         index: dict[str, list[TeacherBrief]] = {}
+        phrases: list[tuple[tuple[frozenset[str], ...], TeacherBrief]] = []
         for row in rows:
             aliases = normalize_aliases(row.aliases)
             brief = TeacherBrief(
@@ -199,13 +239,24 @@ async def _ensure_index(db: AsyncSession) -> None:
                 aliases=aliases,
             )
             keys = surname_stems(row.surname) or {normalize_token(row.surname)}
-            # Прозвища индексируются со всеми падежными формами (только при сборке).
             for alias in aliases:
+                words = alias_words(alias)
+                # «светлый джедай» → отдельный список фраз, а не «склеенный» ключ.
+                if len(words) >= 2:
+                    if len(phrases) < _MAX_ALIAS_PHRASES and all(
+                        len(word) >= _MIN_PHRASE_WORD_LEN for word in words
+                    ):
+                        phrases.append(
+                            (tuple(phrase_word_keys(word) for word in words), brief)
+                        )
+                    continue
+                # Прозвища индексируются со всеми падежными формами (только при сборке).
                 keys |= nickname_forms(alias)
             for key in keys:
                 index.setdefault(key, []).append(brief)
 
         _SURNAME_INDEX = index  # атомарная подмена ссылки
+        _ALIAS_PHRASES = phrases
         _INDEX_VERSION = version
         _INDEX_BUILT_AT = time.monotonic()
 
@@ -216,15 +267,38 @@ async def detect_teachers(db: AsyncSession, question: str, limit: int = 2) -> li
     По слову вопроса берём только `{tok} ∪ surname_stems(tok)`: все падежи
     прозвищ уже лежат ключами индекса, поэтому генерировать формы «на лету»
     не нужно (и нельзя — это источник ложных срабатываний).
+
+    Дополнительно проверяются окна из 2–3 слов для многословных прозвищ:
+    «Кто такой светлый джедай?» → `светлый джедай`, «что спрашивает светлого
+    джедая» → `светлого джедая` (падежи слов фразы).
     """
     await _ensure_index(db)
 
     hits: dict[int, TeacherBrief] = {}
+    word_keys: list[tuple[str, frozenset[str]]] = []
     for token in _TOKENS_RE.findall(question.lower()):
         normalized = normalize_token(token)
-        for key in {normalized} | surname_stems(normalized):
+        if not normalized:
+            continue
+        keys = frozenset({normalized} | surname_stems(normalized))
+        word_keys.append((normalized, keys))
+        for key in keys:
             for brief in _SURNAME_INDEX.get(key, ()):
                 hits.setdefault(brief.id, brief)
+
+    # Фразовые прозвища: позиционное сравнение окон вопроса.
+    for phrase_keys, brief in _ALIAS_PHRASES:
+        size = len(phrase_keys)
+        if size > _MAX_PHRASE_WORDS or size > len(word_keys):
+            continue
+        for start in range(len(word_keys) - size + 1):
+            window = word_keys[start : start + size]
+            if all(
+                keys & expected
+                for (_, keys), expected in zip(window, phrase_keys)
+            ):
+                hits.setdefault(brief.id, brief)
+                break
 
     if not hits:
         return []

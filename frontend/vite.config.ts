@@ -6,6 +6,12 @@ export default defineConfig({
   server: {
     host: true,
     port: 5173,
+    // Windows + Docker bind-mount: inotify не пробрасывает изменения `.tsx`/конфигов,
+    // поэтому HMR «не видел» правки. Polling делает обновления автоматическими.
+    watch: {
+      usePolling: true,
+      interval: 500,
+    },
     proxy: {
         '/api': {
         target: 'http://backend:8000',

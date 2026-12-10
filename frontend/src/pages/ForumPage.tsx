@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, MessageSquare, Plus, RefreshCw } from "lucide-react";
-import { getThreads, isAbortError, type Thread } from "../api";
+import { ArrowRight, MessageSquare, Plus, RefreshCw, UserRound } from "lucide-react";
+import { getThreads, getTreeInstitutes, isAbortError, type Thread } from "../api";
 import { FORUM_CATEGORIES, formatDate } from "../lib/labels";
 import { ThreadListSkeleton } from "../components/Skeleton";
+
+/** Счётчик преподавателей для баннера-моста (фолбэк — фактические данные стенда). */
+const FALLBACK_TEACHERS = 288;
 
 export default function ForumPage() {
   const [activeCategory, setActiveCategory] = useState<string>(FORUM_CATEGORIES[0].id);
@@ -11,6 +14,23 @@ export default function ForumPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [teacherCount, setTeacherCount] = useState(FALLBACK_TEACHERS);
+
+  // Живой счётчик для баннера «В базе уже N преподавателей МАИ».
+  useEffect(() => {
+    const controller = new AbortController();
+    getTreeInstitutes(controller.signal)
+      .then((institutes) => {
+        const total = institutes.reduce((sum, item) => sum + (item.teachers_count ?? 0), 0);
+        if (total > 0) setTeacherCount(total);
+      })
+      .catch((treeError) => {
+        if (!isAbortError(treeError)) {
+          console.warn("[forum] счётчик преподавателей недоступен, используем фолбэк", treeError);
+        }
+      });
+    return () => controller.abort();
+  }, []);
 
   // Мягкая загрузка: список не сносится в «Загрузка…», а гаснет через opacity.
   useEffect(() => {
@@ -115,6 +135,30 @@ export default function ForumPage() {
       </section>
 
       <section className="mt-10">
+        {active.id === "teachers" && (
+          <Link
+            to="/teachers"
+            className="tech-card group mb-4 flex flex-wrap items-center gap-3 border-ai/30 bg-ai/5 p-4 transition-colors hover:border-ai/60"
+          >
+            <span className="grid h-9 w-9 shrink-0 place-items-center border border-ai/40 bg-ai/10 text-ai">
+              <UserRound size={16} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-semibold text-ink">
+                Ищете досье и отзывы?
+              </span>
+              <span className="mt-0.5 block text-xs text-ink-muted">
+                В базе уже {teacherCount} преподавателей МАИ — требования, стиль и советы к
+                экзамену.
+              </span>
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold text-ai transition-transform group-hover:translate-x-0.5">
+              Открыть каталог
+              <ArrowRight size={13} />
+            </span>
+          </Link>
+        )}
+
         <div className="flex flex-wrap items-end justify-between gap-3 border-b border-line pb-3">
           <div>
             <p className="tech-kicker">АКТИВНЫЙ РАЗДЕЛ / {active.code}</p>

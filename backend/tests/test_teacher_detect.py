@@ -14,7 +14,13 @@ import json
 from sqlalchemy import text
 
 from app.db import SessionLocal
-from app.services.teacher_context import detect_teachers, nickname_forms, surname_stems
+from app.services.teacher_context import (
+    alias_words,
+    detect_teachers,
+    nickname_forms,
+    phrase_word_keys,
+    surname_stems,
+)
 
 SURNAME = "чечиков"
 FULL_NAME = "Чечиков Александр Борисович"
@@ -43,6 +49,21 @@ ALIAS_POSITIVE_CASES = [
 ALIAS_NEGATIVE_CASES = [
     "чеченец",
     "чеченский язык",
+]
+
+# --- Регресс Фазы 4.1: прозвище из ДВУХ слов («светлый джедай», Афонин А.А.) ---
+# Раньше `nickname_forms()` склеивал фразу в «светлыйджедай», и вопрос
+# «Кто такой светлый джедай?» не находил преподавателя вообще.
+PHRASE_ALIAS = "светлый джедай"
+PHRASE_CASES = [
+    "Кто такой светлый джедай?",
+    "что спрашивает светлый джедай на экзамене",
+    "как сдать экзамен светлому джедаю",
+    "сдавал у светлого джедая",
+]
+PHRASE_NEGATIVE_CASES = [
+    "светлый день",
+    "звёздные войны джедаи",
 ]
 
 
@@ -79,6 +100,30 @@ def check_nickname_forms() -> bool:
     if nickname_forms("аа"):
         print("FAIL nickname_forms('аа') должен быть пустым (короче 3 символов)")
         ok = False
+    # «й» на конце: джедай → джедая/джедаю (а не «джедайя»).
+    jedi = nickname_forms("джедай")
+    for form in ("джедая", "джедаю", "джедаем", "джедае"):
+        if form not in jedi:
+            print(f"FAIL nickname_forms('джедай'): нет формы {form}")
+            ok = False
+    return ok
+
+
+def check_phrase_words() -> bool:
+    """Многословное прозвище делится на слова и даёт ключи падежей."""
+    ok = True
+    if alias_words(PHRASE_ALIAS) != ["светлый", "джедай"]:
+        print(f"FAIL alias_words('{PHRASE_ALIAS}') -> {alias_words(PHRASE_ALIAS)}")
+        ok = False
+    keys = phrase_word_keys("джедай")
+    for form in ("джедай", "джедая", "джедаю"):
+        if form not in keys:
+            print(f"FAIL phrase_word_keys('джедай'): нет {form}")
+            ok = False
+    # Однобуквенные слова фраз («л а») не индексируются.
+    if len(alias_words("л а")) == 2 and all(len(w) >= 3 for w in alias_words("л а")):
+        print("FAIL: фраза из однобуквенных слов не должна индексироваться")
+        ok = False
     return ok
 
 
@@ -100,6 +145,24 @@ async def _ensure_alias(db, teacher_id: int) -> tuple[bool, list[str]]:
     await db.commit()
     return True, original
 
+
+
+async def _find_teacher_by_alias(db, alias: str) -> int | None:
+    """Преподаватель с точным прозвищем (без создания записей)."""
+    row = (
+        await db.execute(
+            text(
+                "SELECT id FROM teachers t "
+                "WHERE EXISTS ("
+                "  SELECT 1 FROM jsonb_array_elements_text(t.aliases) AS al "
+                "  WHERE lower(al) = :alias"
+                ") "
+                "ORDER BY reviews_count DESC, id LIMIT 1"
+            ),
+            {"alias": alias},
+        )
+    ).first()
+    return row[0] if row else None
 
 
 async def _ensure_teacher(db) -> tuple[int | None, bool]:
@@ -136,6 +199,8 @@ async def _ensure_teacher(db) -> tuple[int | None, bool]:
 async def main() -> int:
     ok = check_stems()
     if not check_nickname_forms():
+        ok = False
+    if not check_phrase_words():
         ok = False
     created_id = None
     created_by_test = False
@@ -181,6 +246,35 @@ async def main() -> int:
             print(f"{'OK  ' if not ids else 'FAIL'} detect_teachers('{query}') -> {ids} (ложное?)")
             if ids:
                 ok = False
+
+        # Регресс Фазы 4.1: прозвище из двух слов («светлый джедай»).
+        phrase_teacher_id = await _find_teacher_by_alias(db, PHRASE_ALIAS)
+        if phrase_teacher_id is None:
+            print(
+                f"NOTE: в БД нет преподавателя с прозвищем «{PHRASE_ALIAS}» — "
+                "фразовые кейсы пропущены (запустите scraper profile)"
+            )
+        else:
+            for query in PHRASE_CASES:
+                found = await detect_teachers(db, query)
+                ids = [brief.id for brief in found]
+                hit = phrase_teacher_id in ids
+                print(
+                    f"{'OK  ' if hit else 'FAIL'} detect_teachers('{query}') -> {ids} "
+                    f"(фразовое прозвище, ожидался id={phrase_teacher_id})"
+                )
+                if not hit:
+                    ok = False
+
+            for query in PHRASE_NEGATIVE_CASES:
+                found = await detect_teachers(db, query)
+                ids = [brief.id for brief in found]
+                print(
+                    f"{'OK  ' if not ids else 'FAIL'} detect_teachers('{query}') -> {ids} "
+                    "(ожидалось [] — не фразовое прозвище)"
+                )
+                if ids:
+                    ok = False
 
         if alias_added:
             await db.execute(

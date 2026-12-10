@@ -5,9 +5,10 @@ import {
   Database,
   Library,
   MessagesSquare,
+  Network,
   Search,
   Sparkles,
-  UploadCloud,
+  UserRound,
 } from "lucide-react";
 import AiSearchWidget, { type AiSearchWidgetHandle } from "../components/AiSearchWidget";
 import { getTreeInstitutes, isAbortError } from "../api";
@@ -17,39 +18,49 @@ interface Stats {
   teachers: number;
 }
 
-/** Фолбэк совпадает с фактическими данными стенда (Фаза 4.0). */
-const FALLBACK_STATS: Stats = { institutes: 12, teachers: 286 };
+/** Фолбэк совпадает с фактическими данными стенда (Фаза 4.2). */
+const FALLBACK_STATS: Stats = { institutes: 12, teachers: 288 };
 
 const ENTRIES = [
   {
     code: "01",
+    title: "Дерево МАИ",
+    description:
+      "Институт → предмет → преподаватель. Весь учебный граф МАИ со счётчиками кафедр и материалов.",
+    to: "/tree",
+    action: "Открыть дерево",
+    icon: Network,
+    accent: "border-t-cyan",
+  },
+  {
+    code: "02",
+    title: "Преподаватели и досье",
+    description:
+      "286+ досье: требования, стиль преподавания, советы к экзамену и студенческие прозвища.",
+    to: "/teachers",
+    action: "Открыть каталог",
+    icon: UserRound,
+    accent: "border-t-ai",
+  },
+  {
+    code: "03",
     title: "Библиотека",
     description:
       "Методички, лабораторные и пособия кафедр МАИ — с фильтрами по институту и предмету.",
     to: "/library",
-    action: "Открыть каталог",
+    action: "Открыть библиотеку",
     icon: Library,
     accent: "border-t-mai",
   },
   {
-    code: "02",
+    code: "04",
     title: "Форум студентов",
     description:
       "Разборы решений, вопросы по преподавателям и обмен опытом в четырёх разделах.",
     to: "/forum",
     action: "Перейти на форум",
     icon: MessagesSquare,
-    accent: "border-t-cyan",
-  },
-  {
-    code: "03",
-    title: "Поделиться материалом",
-    description:
-      "Загрузите свой конспект или пособие — файл попадёт в общий архив и в ИИ-поиск.",
-    to: "/upload",
-    action: "Загрузить файл",
-    icon: UploadCloud,
-    accent: "border-t-ai",
+    accent: "border-t-signal-emerald",
   },
 ];
 
@@ -165,7 +176,7 @@ export default function HomePage() {
         <AiSearchWidget ref={widgetRef} />
       </section>
 
-      <section className="mt-14 grid gap-3 md:grid-cols-3">
+      <section className="mt-14 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         {ENTRIES.map((entry) => {
           const Icon = entry.icon;
           return (

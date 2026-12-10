@@ -158,7 +158,7 @@ _CHUNK_SQL_WITH_SCOPE = (
               AND c.material_id IN (SELECT id FROM scope)
             LIMIT 20
         )
-        SELECT m.title, c.content,
+        SELECT m.id AS material_id, m.title, c.content,
                (COALESCE(1.0 / (60 + v.rank), 0.0) + COALESCE(1.0 / (60 + t.rank), 0.0)) AS score
         FROM document_chunks c
         JOIN materials m ON m.id = c.material_id
@@ -186,7 +186,7 @@ _CHUNK_SQL_NO_SCOPE = """
             WHERE search_tsv @@ websearch_to_tsquery('russian', :fts_q)
             LIMIT 20
         )
-        SELECT m.title, c.content,
+        SELECT m.id AS material_id, m.title, c.content,
                (COALESCE(1.0 / (60 + v.rank), 0.0) + COALESCE(1.0 / (60 + t.rank), 0.0)) AS score
         FROM document_chunks c
         JOIN materials m ON m.id = c.material_id

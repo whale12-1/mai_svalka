@@ -7,8 +7,9 @@ from sqlalchemy.orm import selectinload
 from ..db import get_db
 from ..deps import require_admin
 from ..models import Material
-from ..models_knowledge import Department, Institute, Teacher
+from ..models_knowledge import Department, Institute, Subject, Teacher
 from ..services.teacher_context import normalize_aliases
+from ..services.teacher_search import subject_teacher_condition
 from ..schemas_knowledge import (
     TeacherBriefOut,
     TeacherDetailOut,
@@ -20,7 +21,9 @@ from ..schemas_knowledge import (
 router = APIRouter(prefix="/teachers", tags=["teachers"])
 
 
-def _brief(t: Teacher, dep: Department | None) -> TeacherBriefOut:
+def _brief(
+    t: Teacher, dep: Department | None, institute_number: int | None = None
+) -> TeacherBriefOut:
     return TeacherBriefOut(
         id=t.id,
         full_name=t.full_name,
@@ -28,6 +31,7 @@ def _brief(t: Teacher, dep: Department | None) -> TeacherBriefOut:
         aliases=list(t.aliases or []),
         department_id=t.department_id,
         department_code=dep.code if dep else None,
+        institute_number=institute_number,
         academic_degree=t.academic_degree,
         teaching_style=t.teaching_style,
         strictness_score=float(t.strictness_score) if t.strictness_score else None,
@@ -41,24 +45,52 @@ async def list_teachers(
     q: str | None = None,
     department_code: str | None = None,
     institute_number: int | None = Query(default=None, ge=1, le=99),
+    institute_id: int | None = Query(default=None, ge=1),
+    subject_id: int | None = Query(
+        default=None, ge=1, description="преподаватели кафедры предмета / его материалов"
+    ),
+    has_profile: bool | None = Query(
+        default=None, description="true — только преподаватели с готовым ИИ-досье"
+    ),
     subject: str | None = None,
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=200),
+    page_size: int = Query(default=20, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(Teacher, Department, func.count().over().label("total")).outerjoin(
-        Department, Teacher.department_id == Department.id
+    # `Institute` нужен всегда: в элементах отдаём `institute_number` (бейдж «Институт №3»).
+    stmt = (
+        select(Teacher, Department, Institute.number, func.count().over().label("total"))
+        .outerjoin(Department, Teacher.department_id == Department.id)
+        .outerjoin(Institute, Department.institute_id == Institute.id)
     )
     if institute_number:
-        stmt = stmt.outerjoin(Institute, Department.institute_id == Institute.id).where(
-            Institute.number == institute_number
+        stmt = stmt.where(Institute.number == institute_number)
+    if institute_id:
+        stmt = stmt.where(Institute.id == institute_id)
+    if subject_id is not None:
+        subject_row = (
+            await db.execute(select(Subject).where(Subject.id == subject_id))
+        ).scalar_one_or_none()
+        if subject_row is None:
+            raise HTTPException(404, "Subject not found")
+        stmt = stmt.where(subject_teacher_condition(subject_row))
+    if has_profile is not None:
+        stmt = stmt.where(
+            Teacher.profile_updated_at.is_not(None)
+            if has_profile
+            else Teacher.profile_updated_at.is_(None)
         )
     if q and q.strip():
         norm = q.strip().lower().replace("ё", "е")
+        pattern = f"%{q.strip()}%"
+        # `aliases` — JSONB: `CAST(... AS text)` отдаёт содержимое как UTF-8,
+        # поэтому «светлый джедай» находится и для экранированных записей.
         stmt = stmt.where(
             or_(
                 Teacher.normalized_name.like(f"{norm}%"),
-                Teacher.full_name.ilike(f"%{q.strip()}%"),
+                Teacher.full_name.ilike(pattern),
+                cast(Teacher.aliases, Text).ilike(f"%{norm}%"),
+                cast(Teacher.aliases, Text).ilike(pattern),
             )
         )
     if department_code:
@@ -69,21 +101,27 @@ async def list_teachers(
     stmt = stmt.order_by(Teacher.full_name).offset((page - 1) * page_size).limit(page_size)
     rows = (await db.execute(stmt)).all()
 
-    items = [_brief(t, dep) for t, dep, _total in rows]
-    total = rows[0][2] if rows else 0
+    items = [
+        _brief(t, dep, institute_number=inst_number)
+        for t, dep, inst_number, _total in rows
+    ]
+    total = rows[0][3] if rows else 0
     return TeacherListOut(items=items, total=total, page=page, page_size=page_size)
 
 
 @router.get("/{teacher_id}", response_model=TeacherDetailOut)
 async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
     stmt = (
-        select(Teacher)
+        select(Teacher, Institute.number)
+        .outerjoin(Department, Teacher.department_id == Department.id)
+        .outerjoin(Institute, Department.institute_id == Institute.id)
         .where(Teacher.id == teacher_id)
         .options(selectinload(Teacher.reviews), selectinload(Teacher.department))
     )
-    teacher = (await db.execute(stmt)).scalar_one_or_none()
-    if not teacher:
+    row = (await db.execute(stmt)).first()
+    if not row:
         raise HTTPException(404, "Teacher not found")
+    teacher, institute_number = row
 
     reviews = sorted(
         teacher.reviews,
@@ -106,7 +144,7 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
         )
     ).all()
 
-    base = _brief(teacher, teacher.department)
+    base = _brief(teacher, teacher.department, institute_number=institute_number)
     return TeacherDetailOut(
         **base.model_dump(),
         official_url=teacher.official_url,

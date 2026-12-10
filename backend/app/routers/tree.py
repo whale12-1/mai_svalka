@@ -100,12 +100,22 @@ mat AS (
     FROM materials
     WHERE subject_id IS NOT NULL AND institute_id = :institute_id
     GROUP BY subject_id
+),
+dept_teach AS (
+    SELECT d.id AS department_id, count(t.id) AS cnt
+    FROM departments d
+    JOIN teachers t ON t.department_id = d.id
+    GROUP BY d.id
 )
 SELECT s.id, s.canonical_name, s.aliases, s.department_id,
+       d.code AS department_code,
        COALESCE(mat.teachers_cnt, 0) AS teachers_count,
+       COALESCE(dept_teach.cnt, 0) AS department_teachers_count,
        COALESCE(mat.cnt, 0) AS materials_count
 FROM subjects s
 JOIN inst_subjects t ON t.id = s.id
+LEFT JOIN departments d ON d.id = s.department_id
+LEFT JOIN dept_teach ON dept_teach.department_id = s.department_id
 LEFT JOIN mat ON mat.subject_id = s.id
 WHERE CAST(:pattern AS varchar) IS NULL
    OR lower(s.canonical_name) LIKE CAST(:pattern AS varchar)
@@ -174,7 +184,8 @@ candidates AS (
 SELECT t.id, t.full_name, t.surname, t.aliases, t.department_id,
        d.code AS department_code, i.number AS institute_number,
        t.teaching_style, t.strictness_score, t.reviews_count,
-       COALESCE(mat.cnt, 0) AS materials_count
+       COALESCE(mat.cnt, 0) AS materials_count,
+       (t.profile_updated_at IS NOT NULL) AS has_profile
 FROM teachers t
 JOIN candidates c ON c.id = t.id
 LEFT JOIN departments d ON d.id = t.department_id
@@ -317,6 +328,39 @@ async def get_teacher_card(
     ).mappings().all()
     tabs = await _teacher_tabs(db, teacher_id, subject_id)
 
+    # Предметы для чипсов: кафедра преподавателя + дисциплины его материалов.
+    # В `teacher_reviews` колонки `subject` нет — из отзывов предмет не достаётся.
+    subjects: list[str] = []
+    if teacher.department_id is not None:
+        subjects.extend(
+            (
+                await db.execute(
+                    text(
+                        "SELECT DISTINCT canonical_name FROM subjects "
+                        "WHERE department_id = :dep ORDER BY canonical_name LIMIT 8"
+                    ),
+                    {"dep": teacher.department_id},
+                )
+            )
+            .scalars()
+            .all()
+        )
+    subjects.extend(
+        (
+            await db.execute(
+                text(
+                    "SELECT DISTINCT discipline FROM materials "
+                    "WHERE teacher_id = :tid AND discipline IS NOT NULL "
+                    "ORDER BY discipline LIMIT 8"
+                ),
+                {"tid": teacher_id},
+            )
+        )
+        .scalars()
+        .all()
+    )
+    subjects = list(dict.fromkeys(subjects))[:8]
+
     return TeacherCardOut(
         id=teacher.id,
         full_name=teacher.full_name,
@@ -325,6 +369,7 @@ async def get_teacher_card(
         department_id=teacher.department_id,
         department_code=department.code if department else None,
         department_name=department.name if department else None,
+        subjects=subjects,
         institute_id=institute.id if institute else None,
         institute_number=institute.number if institute else None,
         academic_degree=teacher.academic_degree,
@@ -351,6 +396,7 @@ async def get_teacher_card(
         tabs=tabs,
         materials_total=sum(tab.count for tab in tabs),
         subject_id=subject_id,
+        profile_updated_at=teacher.profile_updated_at,
     )
 
 

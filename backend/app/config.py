@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     # Отдавать ли в /search/ai служебный `debug_context` (сырые чанки). В проде — False.
     ai_debug_context: bool = False
+    # Порог релевантности реранкера (сигмоида 0…1): чанки ниже порога не идут в
+    # `sources`/`source_items`. Без него на вопрос без совпадений в документах
+    # («Кто такой светлый джедай?») в источники попадал случайный PDF.
+    ai_rerank_min_score: float = 0.30
     # Привязывать первого найденного автора, если в строке «Иванов И.И., Петров П.П.»
     # распознано несколько преподавателей (иначе teacher_id остаётся NULL).
     auto_link_first_author: bool = True

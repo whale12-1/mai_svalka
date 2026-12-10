@@ -86,6 +86,159 @@ npm хоста в тот же `frontend/node_modules`).
 `/tree/institutes/{id}/subjects` → `/tree/subjects/{id}/teachers` → `/tree/teachers/{id}/card`),
 кликабельные источники ИИ (после добавления `id` в `sources`).
 
+> **Обновлено в Фазе 4.2 (§0.3):** все четыре ограничения из списка выше устранены —
+> `sources` получил `source_items` с `id`, `teachers` в ответе ИИ содержат `department_code`,
+> `MaterialListOut.discipline` стал nullable, а `/teachers` и дерево знаний реализованы
+> (`/teachers`, `/teachers/:id`, `/tree`).
+
+## 0.4 Фаза 4.2.1 — багфикс по живым скринам (2026-12-10)
+
+Миграций нет. `docker compose restart backend frontend`; образы не пересобирались,
+`.env`/`hf_cache`/`worker`/`scraper` не трогались.
+
+### 0.4.1 🔴 500 на `GET /materials/{id}` — причина и фикс
+
+В логах `backend` был `sqlalchemy.exc.MissingGreenlet: greenlet_spawn has not been called`,
+в трейсбеке — `materials.py:316 get_material` → `materials.py:77 _to_out` → `pool.connect()` →
+`_do_ping_w_event` → `do_ping`.
+
+Причина: `get_material` собирал ответ **после** `UPDATE materials SET views = views + 1`.
+ORM-UPDATE помечает `updated_at` как устаревший (`onupdate=func.now()`), а ленивая догрузка
+атрибута ORM-объекта в `AsyncSession` выполняется синхронно и требует нового соединения —
+отсюда `MissingGreenlet` (500 на **любом** материале, не только на `failed`).
+
+Фикс: `payload = _to_out(m)` собирается до инкремента, затем `UPDATE` + `commit()`,
+затем `payload.views += 1`. В `download_file` `mime_type` читается до `commit()`
+(та же ловушка). Проверено: `/materials/5`, `/16`, `/18` → **200**.
+
+### 0.4.2 🟡 Каскадные справочники и все преподаватели А–Я
+
+| Что | Как |
+|---|---|
+| `GET /directory/subjects` | новый `institute_id`: предметы кафедр института ИЛИ предметы его материалов; `404` на неизвестный институт. Живьём: `?institute_id=8` → **10 предметов** (было 24 глобально) |
+| `GET /directory/teachers` | **новый** лёгкий эндпоинт: `institute_id`, `subject_id`, `q`, `limit` → `{items, total}`; `items` содержит `id, full_name, department_code, institute_id, institute_number`. Живьём: **288 записей** (items == total), последняя по алфавиту — «Яковлев Андрей Алексеевич» |
+| `GET /teachers` | новый `subject_id` (кафедра предмета / материалы / `subjects_json`), `page_size` до **500**. Живьём: `?institute_id=3&page_size=500` → items == total, последний — «Яковлев Андрей Алексеевич» |
+| `backend/app/services/teacher_search.py` | общее условие «преподаватель относится к предмету» для обоих эндпоинтов |
+
+Отзывы (`teacher_reviews`) в фильтр по предмету **не входят**: колонки `subject` в таблице нет.
+
+### 0.4.3 🟡 Умный русский поиск `GET /materials?q=…`
+
+`ILIKE` по `title/description/discipline/teacher` + `ILIKE` по каждому слову отдельно +
+русский FTS (`search_tsv` и `to_tsvector(title+description+discipline+teacher)`) с расширением
+студенческих сокращений (`методичк→методическ`, `лаб→лабораторн`, `курсач→курсов`,
+`домашк→домашн`, `лекц→лекци`, `шпор→билет`). Термы объединяются через **OR**
+(`to_tsquery`), потому что `plainto_tsquery` склеивает их через AND и «методичка методическ»
+не находится никогда.
+
+Живьём: `?q=методичка` → **6 материалов** (в т.ч. «Методические указания к лабораторным
+работам…»), `?q=лаба` → **5 материалов**.
+
+### 0.4.4 🟡 Промпт ИИ: ответ по досье без оговорки
+
+`backend/app/ai_service.py`: блок «Если контекст не содержит нужной информации…» добавляется
+в системный промпт **только когда досье преподавателя не передано**. Если досье есть —
+модель обязана отвечать сразу по нему и не писать «В загруженных материалах нет ответа…».
+Ключ кэша `/search/ai` поднят до `ai_answer:v3:`.
+
+Живьём `GET /search/ai?q=Кто такой светлый джедай?` → `teachers = [{id: 26, department_code: "305"}]`,
+`sources = 0`, `source_items = 0`, фраза «нет ответа» **отсутствует**; ответ:
+> Согласно досье преподавателя, «светлым джедаем» студенты называют **Афонина Александра Анатольевича** — кандидата технических наук, преподавателя кафедры 305.
+
+### 0.4.5 Фронтенд
+
+* `frontend/vite.config.ts` — `server.watch: { usePolling: true, interval: 500 }` (Windows + Docker
+  bind-mount: правки `.tsx` подхватываются без ручного рестарта контейнера).
+* `App.tsx` + `index.css` — `.no-scrollbar` (`scrollbar-width:none` + `::-webkit-scrollbar{display:none}`),
+  `overflow-y-hidden`, `md:overflow-visible`: стрелки ▲▼ в шапке больше не появляются.
+* `AiAssistantPage` / `LibraryPage` / `TeachersPage` — каскад институт → предмет → преподаватель
+  с счётчиками в опциях (`Любой (288)` → `Любой (237)` → `Любой (12)`); несовпадающие
+  предмет/преподаватель сбрасываются.
+* `TeacherDetailPage` — «Быстрые вопросы к ИИ» с полным ФИО и нормальным падежом
+  («…у преподавателя Абашев В.М.?»), чипсы предметов и названия кафедры под шапкой,
+  нулевые строки сводки скрыты.
+
+### 0.4.6 Факты из БД (read-only)
+
+| Проверка | Результат |
+|---|---|
+| `teachers` по маске `чеч%` / алиасы | `id=41` Чечиков Юрий Борисович, `id=319` Чечиков А.Б. (кафедра 14), `aliases = []` — прозвища «чеча» в БД нет (тест восстанавливает его после прогона) |
+| `teacher_reviews` | колонки `subject` нет: id, teacher_id, source_id, source_url, raw_text, rating, review_date, review_hash, created_at |
+| Откуда `subjects` в карточке | предметы кафедры преподавателя (`subjects.department_id`) + `materials.discipline` его материалов; у Афонина (кафедра 305) предметов нет → показывается название кафедры |
+| `materials` #5/#16/#18 | `discipline`/`institute`/`teacher`/`description` — без NULL (500 был именно из-за `MissingGreenlet`) |
+
+## 0.3 Фаза 4.2 — фиксы RAG, дерево знаний, преподаватели и полноэкранный ИИ (2026-12-10)
+
+
+Миграций нет. `backend` перезапущен (`docker compose restart backend`), образы не пересобирались,
+`.env` / `hf_cache` / `worker` / `scraper` / `docker-compose.yml` не трогались. Проверено
+`docker compose logs backend` — старт без ошибок.
+
+### 0.3.1 Причина и фикс бага «Кто такой светлый джедай?»
+
+Две независимые причины, обе устранены:
+
+1. **Детект преподавателя.** `backend/app/services/teacher_context.py`: `normalize_token()` вырезал
+   пробел, поэтому многословный алиас из БД (`teachers.aliases = ["светлый джедай"]`, Афонин А.А.
+   `id=26`) попадал в `_SURNAME_INDEX` «склеенным» ключом `светлыйджедай`. Вопрос же токенизируется
+   по словам (`кто · такой · светлый · джедай`) — совпадения нет. Знак `?` и регистр были ни при чём.
+   Теперь многословные прозвища живут в отдельном списке `_ALIAS_PHRASES` (ключи каждого слова:
+   слово + падежные формы + основы), а `detect_teachers()` сравнивает окна 2–3 слов позиционно.
+   Плюс `nickname_forms()` корректно склоняет слова на `й` (`джедай → джедая/джедаю/джедаем`).
+2. **Мусорный PDF в `sources`.** `build_chunk_search_sql()` всегда возвращает 20 ближайших чанков
+   без порога, а реранкер не фильтровал результат → на вопрос без совпадений в документах в
+   источники попадал случайный PDF по физике. Добавлен `AI_RERANK_MIN_SCORE=0.30` (сигмоида
+   cross-encoder): чанки ниже порога отбрасываются с логом `реранк отбросил N чанков ниже порога`.
+
+### 0.3.2 Новые/расширенные контракты API (всё аддитивно)
+
+| Эндпоинт | Что добавлено |
+|---|---|
+| `GET /search/ai` | `source_items: [{"id": int, "title": str}]` (кликабельные источники), `department_code` в каждом элементе `teachers`; `sources` теперь упорядочен (было `list({...})`); ключ кэша `ai_answer:v2:…` — старые ответы без новых полей не отдаются |
+| `GET /teachers` | `institute_id`, `has_profile` (фильтр «Только с ИИ-досье»), поиск `q` по прозвищам (`aliases`), `institute_number` в элементах |
+| `GET /tree/institutes/{id}/subjects` | `department_code`, `department_teachers_count` |
+| `GET /tree/subjects/{id}/teachers` | `has_profile` |
+| `GET /tree/teachers/{id}/card` | `profile_updated_at` |
+| `GET /search` | `MaterialListOut.discipline` стал `str \| None` — 500 на материале без дисциплины больше невозможен |
+
+### 0.3.3 Фронтенд
+
+Новые экраны: `/tree` (`TreePage`), `/teachers` (`TeachersPage`), `/teachers/:id`
+(`TeacherDetailPage`), `/ai` (`AiAssistantPage`); новые компоненты `TeacherCard`, `AiAnswer`
+(общий рендер ответа ИИ — используется и на главной в `AiSearchWidget`). Навигация в шапке
+расширена до 6 пунктов (+ `+ Загрузить`), на главной — 4 карточки-входа, на форуме при активном
+разделе «Преподаватели» появился баннер-мост в каталог. Селекты институтов показывают
+`№N · Полное название` вместо `№N · ИN`, бейдж авторов в `MaterialCard` усечён с `title`.
+
+Блок «ИИ-ДОСЬЕ» в карточке преподавателя использует только публичные поля:
+`teaching_style`, шкала `strictness_score` (1–5 в БД → `x/10`; ≤4 emerald, 5–7 amber, ≥8 red),
+`requirements_summary`, `exam_tips`. Поле `ai_assistant_instructions` (внутренняя инструкция для
+промпта LLM) на публичной карточке **не выводится**.
+
+### 0.3.4 Фактические данные стенда (read-only проверки)
+
+| Проверка | Результат |
+|---|---|
+| `teachers` / с досье | **288** / **38** |
+| `materials` | **13** (11 привязаны к институту №8) |
+| Алиас `["светлый джедай"]` | Афонин Александр Анатольевич `id=26`, кафедра **305**, институт **3**, 3 отзыва, `has_profile=true` |
+| `GET /tree/institutes/8/subjects` | предмет 5 «Физика»: `department_code="801"`, `teachers_count=0`, `department_teachers_count=2`, `materials_count=10` |
+
+### 0.3.5 Известные ограничения (актуально на 4.2)
+
+1. **Уровень 3 дерева** отдаёт преподавателей по трём источникам (материалы предмета,
+   `teachers.subjects_json`, «та же кафедра»), поэтому для крупных кафедр это десятки человек —
+   список пагинируется по `X-Total-Count`.
+2. **`teachers_count` у предмета** считается по `materials.teacher_id`, а он `NULL` у всех
+   материалов → UI показывает `department_teachers_count`, пока `teachers_count == 0`.
+3. **`/directory/subjects` не фильтруется по институту** — селект предметов в `/ai` остаётся
+   глобальным (ограничение бэкенда, отдельная задача).
+4. **Материалы преподавателей** (`teacher_id`) по-прежнему пусты — карточка преподавателя честно
+   показывает empty-state с кнопкой загрузки; массовая привязка —
+   `python -m app.seeds.backfill_material_authors --apply`.
+5. **Селект преподавателей в `/ai`** грузит 200 записей (`page_size=200`); преподаватель из URL
+   (`?teacher_id=`) добавляется в список отдельной опцией, если не попал в первые 200.
+
 ## 0. Фаза 4.0 — доводка бэкенда и БД (2026-12-10)
 
 Миграция **`d9a4c1b7e2f5`**: `materials.error_message`, CHECK `ck_materials_status`,

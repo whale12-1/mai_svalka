@@ -38,6 +38,21 @@ class SubjectOut(BaseModel):
     department_id: int | None = None
 
 
+class TeacherDirectoryOut(BaseModel):
+    """Лёгкая запись для выпадающих списков (все преподаватели А–Я, без досье)."""
+
+    id: int
+    full_name: str
+    department_code: str | None = None
+    institute_id: int | None = None
+    institute_number: int | None = None
+
+
+class TeacherDirectoryPageOut(BaseModel):
+    items: list[TeacherDirectoryOut] = Field(default_factory=list)
+    total: int = 0
+
+
 # --- Досье преподавателей ---
 
 class TeacherBriefOut(BaseModel):
@@ -50,6 +65,8 @@ class TeacherBriefOut(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     department_id: int | None = None
     department_code: str | None = None
+    # Номер института кафедры — бейдж «Институт №3» в каталоге /teachers.
+    institute_number: int | None = None
     academic_degree: str | None = None
     teaching_style: str | None = None
     strictness_score: float | None = None
@@ -243,7 +260,12 @@ class SubjectNodeOut(BaseModel):
     canonical_name: str
     aliases: list[str] = Field(default_factory=list)
     department_id: int | None = None
+    # Код кафедры предмета — бейдж «Каф. 307» на карточке предмета в дереве.
+    department_code: str | None = None
+    # Преподаватели по материалам предмета (у всех материалов teacher_id = NULL → 0).
     teachers_count: int = 0
+    # Преподаватели кафедры предмета — честный счётчик для карточки уровня 2.
+    department_teachers_count: int = 0
     materials_count: int = 0
 
 
@@ -260,6 +282,8 @@ class TeacherNodeOut(BaseModel):
     strictness_score: float | None = None
     reviews_count: int = 0
     materials_count: int = 0
+    # Готово ли ИИ-досье (статус «ИИ-досье готово» в карточке преподавателя).
+    has_profile: bool = False
 
 
 class MaterialTabOut(BaseModel):
@@ -298,6 +322,8 @@ class TeacherCardOut(BaseModel):
     department_id: int | None = None
     department_code: str | None = None
     department_name: str | None = None
+    # Предметы кафедры + дисциплины материалов преподавателя (чипсы под шапкой).
+    subjects: list[str] = Field(default_factory=list)
     institute_id: int | None = None
     institute_number: int | None = None
     academic_degree: str | None = None
@@ -312,3 +338,5 @@ class TeacherCardOut(BaseModel):
     tabs: list[MaterialTabOut] = Field(default_factory=list)
     materials_total: int = 0
     subject_id: int | None = None
+    # Когда ИИ-профилировщик последний раз обновлял досье (кикер «AI DOSSIER»).
+    profile_updated_at: datetime | None = None

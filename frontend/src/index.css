@@ -84,6 +84,17 @@ input[type="number"]::-webkit-inner-spin-button {
   margin: 0;
 }
 
+/* Горизонтальные списки в шапке: системный скроллбар (и его стрелки ▲▼) скрыт,
+   прокрутка пальцем/тачем при этом остаётся. */
+.no-scrollbar {
+  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none; /* Edge legacy */
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none; /* Chromium / Safari */
+}
+
 @layer components {
   .tech-panel {
     @apply bg-surface border border-line rounded-[3px];

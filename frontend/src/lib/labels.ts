@@ -160,3 +160,97 @@ export function formatDateTime(iso?: string | null): string {
     minute: "2-digit",
   });
 }
+
+// --- Дерево знаний и преподаватели (Фаза 4.2) --------------------------------
+
+export interface InstituteLabelSource {
+  number: number;
+  name?: string | null;
+  short_name?: string | null;
+}
+
+/**
+ * Подпись института в селектах: `№3 · Системы управления, информатика…`
+ * (раньше показывался только `short_name` вида «И3»).
+ */
+export function instituteLabel(institute: InstituteLabelSource, maxLen = 52): string {
+  const title = (institute.name || institute.short_name || "").trim();
+  const prefix = `№${institute.number}`;
+  if (!title) return prefix;
+  const text = title.length > maxLen ? `${title.slice(0, maxLen - 1).trimEnd()}…` : title;
+  return `${prefix} · ${text}`;
+}
+
+/** Инициалы квадратного аватара: «Афонин Александр Анатольевич» → «АА». */
+export function initials(fullName?: string | null): string {
+  const parts = (fullName ?? "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "??";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+}
+
+export interface ReviewSourceMeta {
+  label: string;
+  badge: string;
+}
+
+const REVIEW_SOURCES: { match: string; meta: ReviewSourceMeta }[] = [
+  {
+    match: "mai-sten",
+    meta: { label: "mai-sten", badge: "border-violet-400/30 bg-violet-400/10 text-violet-300" },
+  },
+  {
+    match: "studzona",
+    meta: { label: "studzona", badge: "border-sky-400/30 bg-sky-400/10 text-sky-300" },
+  },
+];
+
+/** Бейдж источника отзыва по URL (`mai-sten` / `studzona` / домен). */
+export function reviewSourceMeta(url?: string | null): ReviewSourceMeta {
+  const value = (url ?? "").toLowerCase();
+  for (const item of REVIEW_SOURCES) {
+    if (value.includes(item.match)) return item.meta;
+  }
+  let host = "источник";
+  try {
+    host = new URL(url ?? "").hostname.replace(/^www\./, "");
+  } catch {
+    // Относительный или пустой URL — оставляем подпись по умолчанию.
+  }
+  return { label: host, badge: "border-line bg-surface-2 text-ink-muted" };
+}
+
+export interface StrictnessMeta {
+  /** Подпись для UI: «8/10». */
+  label: string;
+  /** Класс цвета полоски. */
+  bar: string;
+  /** Класс цвета текста. */
+  text: string;
+  /** Заполнение полоски, 0…100 (%). */
+  percent: number;
+}
+
+/**
+ * Строгость из БД (`strictness_score` 1…5) → шкала 1…10 и цвет по ТЗ:
+ * ≤4 — emerald, 5–7 — amber, ≥8 — red.
+ */
+export function strictnessMeta(score?: number | null): StrictnessMeta | null {
+  if (score === null || score === undefined || Number.isNaN(score)) return null;
+  const points = Math.max(1, Math.min(10, Math.round(score * 2)));
+  const tone =
+    points <= 4
+      ? { bar: "bg-signal-emerald", text: "text-signal-emerald" }
+      : points <= 7
+        ? { bar: "bg-signal-amber", text: "text-signal-amber" }
+        : { bar: "bg-signal-red", text: "text-signal-red" };
+  return { label: `${points}/10`, percent: points * 10, ...tone };
+}
+
+/** Текст из БД в абзацы (досье): пустые строки — разделители. */
+export function textParagraphs(text?: string | null): string[] {
+  return (text ?? "")
+    .split(/\n{2,}/)
+    .map((block) => block.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
