@@ -1,0 +1,321 @@
+import { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search } from "lucide-react";
+import {
+  getInstitutes,
+  getMaterials,
+  getSubjects,
+  isAbortError,
+  type Institute,
+  type MaterialListItem,
+  type Subject,
+} from "../api";
+import { MATERIAL_TYPE_OPTIONS } from "../lib/labels";
+import MaterialCard from "../components/MaterialCard";
+import { MaterialListSkeleton } from "../components/Skeleton";
+import { useToast } from "../components/ToastProvider";
+
+const PAGE_SIZE = 12;
+
+type ParamPatch = Record<string, string | number | null>;
+
+export default function LibraryPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const toast = useToast();
+
+  const [items, setItems] = useState<MaterialListItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [institutes, setInstitutes] = useState<Institute[]>([]);
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+
+  const q = searchParams.get("q") ?? "";
+  const instituteId = searchParams.get("institute_id") ?? "";
+  const subjectId = searchParams.get("subject_id") ?? "";
+  const type = searchParams.get("type") ?? "";
+  const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
+
+  const [queryInput, setQueryInput] = useState(q);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  // Синхронизация поля ввода при «назад/вперёд» в браузере и переходе из ИИ-виджета.
+  useEffect(() => {
+    setQueryInput(q);
+  }, [q]);
+
+  // Справочники для фильтров — один запрос на монтирование.
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all([
+      getInstitutes(controller.signal),
+      getSubjects({ limit: 500 }, controller.signal),
+    ])
+      .then(([instituteList, subjectList]) => {
+        setInstitutes(instituteList);
+        setSubjects(subjectList);
+      })
+      .catch((requestError) => {
+        if (!isAbortError(requestError)) {
+          console.warn("[library] справочники недоступны", requestError);
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  // Каталог: фильтры и страница берутся из URL, старый список не сбрасывается.
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+
+    getMaterials(
+      {
+        q,
+        institute_id: instituteId || undefined,
+        subject_id: subjectId || undefined,
+        type: type || undefined,
+        page,
+        page_size: PAGE_SIZE,
+      },
+      controller.signal,
+    )
+      .then((data) => {
+        setItems(data.items);
+        setTotal(data.total);
+      })
+      .catch((requestError) => {
+        if (isAbortError(requestError)) return;
+        const message =
+          requestError instanceof Error ? requestError.message : "Не удалось загрузить каталог";
+        setError(message);
+        setItems([]);
+        setTotal(0);
+        toast.error(message);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [q, instituteId, subjectId, type, page, reloadKey, toast]);
+
+  const updateParams = useCallback(
+    (patch: ParamPatch, resetPage = true) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          for (const [key, value] of Object.entries(patch)) {
+            if (value === null || value === "") {
+              next.delete(key);
+            } else {
+              next.set(key, String(value));
+            }
+          }
+          if (resetPage) next.delete("page");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const submitSearch = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    updateParams({ q: queryInput.trim() || null });
+  };
+
+  const resetFilters = () => {
+    setQueryInput("");
+    setSearchParams(new URLSearchParams(), { replace: true });
+  };
+
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const hasFilters = Boolean(q || instituteId || subjectId || type);
+
+  return (
+    <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="tech-kicker">01 / БИБЛИОТЕКА МАИ</p>
+          <h1 className="mt-2 text-3xl font-bold tracking-tight text-ink sm:text-4xl">
+            Учебные материалы
+          </h1>
+        </div>
+        <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-ink-muted">
+          {loading && items.length === 0 ? "Загружаем каталог…" : `Найдено: ${total}`}
+        </p>
+      </div>
+
+      <div className="mt-6 tech-panel p-4">
+        <form onSubmit={submitSearch} className="flex flex-col gap-2 sm:flex-row">
+          <div className="relative flex-1">
+            <Search
+              size={16}
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-dim"
+            />
+            <input
+              value={queryInput}
+              onChange={(event) => setQueryInput(event.target.value)}
+              className="tech-input pl-9"
+              placeholder="Название, автор или дисциплина…"
+              aria-label="Поиск по каталогу"
+            />
+          </div>
+          <button type="submit" className="tech-btn-primary shrink-0">
+            <Search size={15} />
+            Найти
+          </button>
+        </form>
+
+        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+          <label className="block">
+            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Институт
+            </span>
+            <select
+              value={instituteId}
+              onChange={(event) => updateParams({ institute_id: event.target.value || null })}
+              className="tech-input"
+            >
+              <option value="">Все институты</option>
+              {institutes.map((institute) => (
+                <option key={institute.id} value={institute.id}>
+                  №{institute.number} · {institute.short_name || institute.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block">
+            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Предмет
+            </span>
+            <select
+              value={subjectId}
+              onChange={(event) => updateParams({ subject_id: event.target.value || null })}
+              className="tech-input"
+            >
+              <option value="">Все предметы</option>
+              {subjects.map((subject) => (
+                <option key={subject.id} value={subject.id}>
+                  {subject.canonical_name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block">
+            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Тип материала
+            </span>
+            <select
+              value={type}
+              onChange={(event) => updateParams({ type: event.target.value || null })}
+              className="tech-input"
+            >
+              <option value="">Любой тип</option>
+              {MATERIAL_TYPE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {hasFilters && (
+          <button
+            type="button"
+            onClick={resetFilters}
+            className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-ink-muted transition-colors hover:text-ink"
+          >
+            <FilterX size={13} />
+            Сбросить фильтры
+          </button>
+        )}
+      </div>
+
+      <div className="mt-6">
+        {error && (
+          <div className="tech-panel border-signal-red/40 p-4">
+            <p className="flex items-start gap-2 text-sm text-signal-red">
+              <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+              {error}
+            </p>
+            <button
+              type="button"
+              onClick={() => setReloadKey((value) => value + 1)}
+              className="tech-btn-ghost mt-3 text-xs"
+            >
+              Повторить запрос
+            </button>
+          </div>
+        )}
+
+        {loading && items.length === 0 && (
+          <div className="mt-1">
+            <MaterialListSkeleton count={6} />
+          </div>
+        )}
+
+        {items.length > 0 && (
+          <div
+            aria-busy={loading}
+            className={`grid gap-3 transition-opacity duration-150 ${
+              loading ? "pointer-events-none opacity-60" : "opacity-100"
+            }`}
+          >
+            {items.map((item) => (
+              <MaterialCard key={item.id} item={item} />
+            ))}
+          </div>
+        )}
+
+        {!loading && !error && items.length === 0 && (
+          <div className="tech-panel border-dashed p-10 text-center">
+            <p className="text-sm font-semibold text-ink">Ничего не найдено</p>
+            <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-ink-muted">
+              Попробуйте изменить запрос или сбросить фильтры — в базе есть реальные PDF
+              и пособия кафедр МАИ.
+            </p>
+            {hasFilters && (
+              <button type="button" onClick={resetFilters} className="tech-btn-ghost mt-4 text-xs">
+                <FilterX size={13} />
+                Сбросить фильтры
+              </button>
+            )}
+          </div>
+        )}
+
+        {totalPages > 1 && (
+          <div className="mt-6 flex items-center justify-between gap-3 border-t border-line pt-4">
+            <button
+              type="button"
+              disabled={page <= 1 || loading}
+              onClick={() => updateParams({ page: page - 1 > 1 ? page - 1 : null }, false)}
+              className="tech-btn-ghost text-xs disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ChevronLeft size={14} />
+              Назад
+            </button>
+            <span className="font-mono text-[11px] uppercase tracking-[0.1em] text-ink-muted">
+              Стр. {page} из {totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={page >= totalPages || loading}
+              onClick={() => updateParams({ page: page + 1 }, false)}
+              className="tech-btn-ghost text-xs disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Вперёд
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

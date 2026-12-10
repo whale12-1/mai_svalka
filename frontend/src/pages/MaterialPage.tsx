@@ -1,63 +1,215 @@
 import { useEffect, useState } from "react";
-import { useParams, Link } from "react-router-dom";
-import { getMaterial } from "../api";
+import { Link, useParams } from "react-router-dom";
+import { AlertCircle, ArrowLeft, Download, ExternalLink, FileText } from "lucide-react";
+import { getDownloadUrl, getMaterial, isAbortError, type Material } from "../api";
+import {
+  formatBytes,
+  formatDate,
+  formatDiscipline,
+  materialStatusMeta,
+  materialTypeMeta,
+} from "../lib/labels";
+import { SkeletonLine } from "../components/Skeleton";
 
 export default function MaterialPage() {
   const { id } = useParams();
-  const [m, setM] = useState<any>(null);
+  const materialId = Number(id);
+
+  const [material, setMaterial] = useState<Material | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (id) {
-      getMaterial(Number(id))
-        .then(setM)
-        .catch(() => setError("Не удалось загрузить материал."));
+    if (!Number.isFinite(materialId) || materialId <= 0) {
+      setLoading(false);
+      setError("Материал не найден");
+      return;
     }
-  }, [id]);
 
-  if (error) return <div className="p-10 text-center text-red-500 font-medium">{error}</div>;
-  if (!m) return <div className="p-10 text-center text-gray-500">Загрузка…</div>;
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    setMaterial(null);
+
+    getMaterial(materialId, controller.signal)
+      .then(setMaterial)
+      .catch((requestError) => {
+        if (isAbortError(requestError)) return;
+        // Раньше 404 приводил к `{detail}` и крашу `m.files.map` → белый экран.
+        setError(
+          requestError instanceof Error ? requestError.message : "Не удалось загрузить материал",
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [materialId]);
+
+  if (loading) {
+    return (
+      <div className="mx-auto max-w-4xl px-5 py-12 sm:px-8">
+        <div className="tech-panel space-y-4 p-8">
+          <SkeletonLine className="w-2/3" />
+          <SkeletonLine className="w-1/3" />
+          <div className="flex gap-2 pt-2">
+            <div className="h-5 w-20 animate-pulse rounded-[2px] bg-surface-2" />
+            <div className="h-5 w-16 animate-pulse rounded-[2px] bg-surface-2" />
+          </div>
+          <SkeletonLine className="w-full" />
+          <SkeletonLine className="w-5/6" />
+        </div>
+      </div>
+    );
+  }
+
+  if (error || !material) {
+    return (
+      <div className="mx-auto max-w-3xl px-5 py-16 sm:px-8">
+        <div className="tech-panel p-8">
+          <p className="tech-kicker">Ошибка / материал</p>
+          <h1 className="mt-2 text-xl font-bold text-ink">{error ?? "Материал не найден"}</h1>
+          <p className="mt-3 text-sm leading-relaxed text-ink-muted">
+            Возможно, материал был удалён или ссылка устарела. Проверьте каталог библиотеки.
+          </p>
+          <Link to="/library" className="tech-btn-primary mt-6">
+            <ArrowLeft size={15} />
+            Вернуться в библиотеку
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  const type = materialTypeMeta(material.type);
+  const status = materialStatusMeta(material.status);
+  const discipline = formatDiscipline(material.discipline);
+  const files = material.files ?? [];
+  const isPdf = files.some((file) => file.mime_type === "application/pdf");
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-10">
-      <Link to="/" className="text-blue-600 hover:underline mb-6 inline-block">&larr; Назад к поиску</Link>
-      
-      <div className="bg-white border border-gray-200 rounded-xl p-8 shadow-sm">
-        <h1 className="text-3xl font-bold mb-2">{m.title}</h1>
-        <div className="flex gap-3 text-sm text-gray-500 mb-6">
-          <span className="bg-blue-50 text-blue-700 px-3 py-1 rounded-full">{m.discipline || "Общее"}</span>
-          <span className="bg-gray-100 px-3 py-1 rounded-full">{m.type}</span>
-          {m.teacher && <span>Преподаватель: {m.teacher}</span>}
+    <div className="mx-auto max-w-4xl px-5 py-12 sm:px-8">
+      <nav className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+        <Link to="/library" className="transition-colors hover:text-cyan">
+          Библиотека
+        </Link>
+        {discipline && (
+          <>
+            <span>→</span>
+            <span className="text-ink-muted">{discipline}</span>
+          </>
+        )}
+        <span>→</span>
+        <span className="text-ink-muted">Материал</span>
+      </nav>
+
+      <div className="mt-5 tech-panel p-6 sm:p-8">
+        <h1 className="text-2xl font-bold leading-tight tracking-tight text-ink sm:text-3xl">
+          {material.title}
+        </h1>
+
+        <div className="mt-4 flex flex-wrap items-center gap-1.5">
+          {discipline && (
+            <span className="tech-badge border-line bg-surface-2 text-ink-muted">{discipline}</span>
+          )}
+          <span className={`tech-badge ${type.badge}`}>{type.label}</span>
+          {material.institute && (
+            <span className="tech-badge border-line text-ink-dim">
+              <span className="normal-case">{material.institute}</span>
+            </span>
+          )}
+          {material.course ? (
+            <span className="tech-badge border-line text-ink-dim">Курс {material.course}</span>
+          ) : null}
+          {material.semester ? (
+            <span className="tech-badge border-line text-ink-dim">Семестр {material.semester}</span>
+          ) : null}
+          {status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
+          {material.teacher && (
+            <span className="tech-badge border-line text-ink-dim">
+              <span className="normal-case">{material.teacher}</span>
+            </span>
+          )}
         </div>
 
-        {m.description && (
-          <p className="text-gray-700 mb-8 whitespace-pre-wrap">{m.description}</p>
+        <p className="mt-4 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+          Загружен {formatDate(material.created_at)} · Просмотров {material.views} · Скачиваний{" "}
+          {material.downloads}
+        </p>
+
+        {(material.status !== "ready" || material.error_message) && (
+          <div className="mt-5 flex items-start gap-3 border border-signal-amber/35 bg-signal-amber/5 p-4">
+            <AlertCircle size={16} className="mt-0.5 shrink-0 text-signal-amber" />
+            <div className="text-sm leading-relaxed text-ink-muted">
+              <p className="font-semibold text-ink">
+                {material.status === "failed"
+                  ? "Файл не проиндексирован"
+                  : material.status === "processing"
+                    ? "Идёт индексация — ИИ-поиск увидит материал позже"
+                    : "Есть замечание к индексации"}
+              </p>
+              {material.error_message && <p className="mt-1">{material.error_message}</p>}
+            </div>
+          </div>
         )}
 
-        <h3 className="text-lg font-semibold mb-4 border-b pb-2">Прикрепленные файлы</h3>
-        <ul className="space-y-3">
-          {m.files.map((f: any) => (
-            <li key={f.id} className="flex items-center justify-between bg-gray-50 p-4 rounded-lg border border-gray-100">
-              <div className="flex items-center gap-3">
-                <span className="text-2xl">📄</span>
-                <div>
-                  <a href={f.url} target="_blank" rel="noopener noreferrer" className="text-blue-600 font-medium hover:underline">
-                    {f.filename}
-                  </a>
-                  <div className="text-xs text-gray-400">{(f.size / 1024).toFixed(1)} KB</div>
-                </div>
-              </div>
-              <a 
-                href={f.url} 
-                download
-                className="px-4 py-2 bg-white border border-gray-300 rounded-md text-sm font-medium hover:bg-gray-50 transition-colors"
+        {material.description && (
+          <p className="mt-6 whitespace-pre-wrap text-sm leading-relaxed text-ink-muted">
+            {material.description}
+          </p>
+        )}
+
+        <h2 className="mt-8 border-b border-line pb-2 text-sm font-semibold text-ink">
+          Прикреплённые файлы
+        </h2>
+
+        {files.length === 0 ? (
+          <p className="mt-4 text-sm text-ink-muted">Файлы отсутствуют.</p>
+        ) : (
+          <ul className="mt-4 space-y-2.5">
+            {files.map((file) => (
+              <li
+                key={file.id}
+                className="flex flex-wrap items-center justify-between gap-3 border border-line bg-surface-2 p-3.5"
               >
-                Скачать
-              </a>
-            </li>
-          ))}
-          {m.files.length === 0 && <p className="text-gray-500 text-sm">Файлы отсутствуют.</p>}
-        </ul>
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="grid h-9 w-9 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan">
+                    <FileText size={16} />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-ink">{file.filename}</p>
+                    <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                      {formatBytes(file.size)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={getDownloadUrl(file.url, false)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="tech-btn-ghost text-xs"
+                  >
+                    <ExternalLink size={13} />
+                    Открыть
+                  </a>
+                  <a href={getDownloadUrl(file.url, true)} className="tech-btn-primary text-xs">
+                    <Download size={13} />
+                    Скачать
+                  </a>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {isPdf && (
+          <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+            PDF открывается в браузере, «Скачать» отдаёт файл вложением
+          </p>
+        )}
       </div>
     </div>
   );

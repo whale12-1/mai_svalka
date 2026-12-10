@@ -1,5 +1,58 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-10 — Фаза 4.1: дизайн-система «MAI Aerospace UI», фикс багов, новые экраны (frontend)
+
+Ветка: `feature/scraper`. Бэкенд, БД, `.env`, `worker`, `scraper` и `docker-compose.yml` **не изменялись**
+(только чтение `backend/app/schemas*.py` и `backend/app/routers/*.py` для точных TS-типов).
+Контейнеры не пересоздавались; `frontend` продолжает работать dev-сервером Vite 5.4.21.
+
+### Зависимости
+| Файл | Что именно |
+|---|---|
+| `frontend/package.json`, `frontend/package-lock.json` | добавлен `lucide-react@^1.89.0` (в `dependencies`). `docker compose exec frontend npm install lucide-react` упал на `EACCES`/`rename` (Windows bind-mount), поэтому установка выполнена npm хоста в тот же `frontend/node_modules`; dev-сервер видит пакет (`/node_modules/.vite/deps/lucide-react.js` → 200) |
+
+### Дизайн-система
+| Файл | Что именно |
+|---|---|
+| `frontend/tailwind.config.js` | все токены в `theme.extend`: `colors` (`canvas/surface/surface-2/surface-hover/line/line-strong/ink/ink-muted/ink-dim/mai/mai-hover/cyan/ai/signal-red/signal-emerald/signal-amber`), `fontFamily` (`sans: Manrope`, `mono: IBM Plex Mono`), `borderRadius` (`sm 2px`, `DEFAULT 3px`, `md 4px`) |
+| `frontend/src/index.css` | переписан: **удалены все 15 `!important`-правил** перекраски светлой темы; `.app-shell` → `overflow-x: clip` (починен `position: sticky` шапки); убран render-blocking `@import` Google Fonts; `@layer components` с `.tech-panel/.tech-card/.tech-input/.tech-btn-primary/.tech-btn-ghost/.tech-kicker/.tech-badge`; оставлены hero-визуал и «радарные» плитки форума (псевдоэлементы с `pointer-events: none`) |
+| `frontend/index.html` | `preconnect` (fonts.googleapis.com + fonts.gstatic.com), шрифты через `<link rel="stylesheet">`, `<title>STUDENT DUMP · МАИ</title>`, inline SVG data-URL favicon (был 404), `meta description` |
+
+### Архитектура и компоненты
+| Файл | Что именно |
+|---|---|
+| `frontend/src/api.ts` | **переписан**: TS-типы по `schemas.py`/`schemas_knowledge.py`, `ApiError(status, message)`, `isAbortError`, `request<T>()` (`credentials: 'include'`, строгий `res.ok`, разбор `detail` строкой и массивом Pydantic, `signal`), методы `getMaterials/searchMaterials/getMaterial/uploadMaterial/askAi/getInstitutes/getSubjects/getTreeInstitutes/getThreads/getThread/createThread/createPost`, хелпер `getDownloadUrl(url, forceDownload)` (`?download=true`) |
+| `frontend/src/lib/labels.ts` | **новый**: русские метки типов (`lecture→Лекции … other→Пособие`) и статусов (`ready/processing/failed`), `formatDiscipline` (скрывает технический `new_subject`), единый `FORUM_CATEGORIES` (снял дублирование между страницами форума), `formatBytes`, `formatDate/formatDateTime`, `materialTypeMeta/materialStatusMeta` |
+| `frontend/src/components/ErrorBoundary.tsx` | **новый**: перехват рендер-крашей, экран восстановления (главная/перезагрузка/повтор) вместо белого экрана |
+| `frontend/src/components/ToastProvider.tsx` | **новый**: `useToast()` (`success/error/info`), стек в правом нижнем углу, 4 сек, ручное закрытие, без провайдера не падает |
+| `frontend/src/components/Skeleton.tsx` | **новый**: скелетоны карточек/списка/ИИ-ответа (`animate-pulse`) вместо «Загрузка…» |
+| `frontend/src/components/MaterialCard.tsx` | **новый**: единая карточка (иконка `FileText`, `line-clamp-2`, `ArrowUpRight`, бейджи предмета/типа/статуса/института/курса/скачиваний) |
+| `frontend/src/components/AiSearchWidget.tsx` | **новый**: сегментированный режим `[Поиск по файлам]/[Спросить ИИ]`, чипсы-примеры, скелетон со статусом «Поиск по методичкам и досье МАИ…», карточка `AI RESPONSE` с бейджем `DeepSeek/GigaChat`, блоками «Источники», «Статьи базы знаний», «Найденные преподаватели», ссылка «Открыть все результаты в библиотеке» |
+
+### Страницы и роуты
+| Файл | Что именно |
+|---|---|
+| `frontend/src/App.tsx` | `ErrorBoundary` + `ToastProvider`, sticky-хедер (`sticky top-0 z-30 bg-canvas/85 backdrop-blur-md`), `NavLink` (Главная/Библиотека/Форум) с активной подсветкой, кнопка «+ Загрузить», `ScrollToTop`, `path="*"` → `NotFoundPage` |
+| `frontend/src/pages/HomePage.tsx` | **новый** (вместо `SearchPage`): hero с `public/su57-hero.png` (фикс. контейнер, виньетка, прицел), кнопки «Найти материал» (scroll+focus, без битого `#search`) и «Спросить ИИ», живые счётчики из `/api/tree/institutes` (фолбэк `12`/`286`), `AiSearchWidget`, 3 карточки-входа |
+| `frontend/src/pages/LibraryPage.tsx` | **новый**: `GET /api/materials` с фильтрами `q/institute_id/subject_id/type/page` в URL (`useSearchParams`), селекты из `/api/directory/*`, «Найдено: N», `opacity-60` при перезагрузке (без схлопывания), пагинация, `AbortController` |
+| `frontend/src/pages/MaterialPage.tsx` | переписан: хлебные крошки, русские бейджи, плашка о статусе индексации/`error_message`, список файлов с «Открыть» (inline) и «Скачать» (`?download=true`), безопасная обработка 404 (раньше `m.files.map` на `{detail}` → белый экран) |
+| `frontend/src/pages/UploadPage.tsx` | переписан на `tech-*`: институт/предмет (select + «ввести вручную»)/тип/преподаватель, drag-and-drop, `accept`-список, превалидация `≤50 МБ` до отправки, `institute_id/subject_id/discipline` в `FormData`, toast + переход на `/m/{id}` |
+| `frontend/src/pages/ForumPage.tsx` | переписан: 4 плитки с `lucide`-иконками и сохранёнными дугами, мягкая загрузка `opacity-60` + `AbortController`, убран лживый счётчик «0 ответов» (API списка отдаёт `posts: []`) |
+| `frontend/src/pages/CreateThreadPage.tsx` | переписан: `tech-panel`/`tech-input`/`tech-btn-primary`, категории из `FORUM_CATEGORIES`, «← Назад к форуму», toast после публикации |
+| `frontend/src/pages/ThreadPage.tsx` | переписан: ответ добавляется в стейт оптимистично — **без `setLoading(true)`** (страница больше не схлопывается при отправке), `submitting` только на кнопке |
+| `frontend/src/pages/NotFoundPage.tsx` | **новый**: `404 / МАРШРУТ НЕ НАЙДЕН` + кнопки на главную/в библиотеку |
+| `frontend/src/pages/SearchPage.tsx` | **удалён** (функциональность перенесена в `HomePage` + `AiSearchWidget` + `LibraryPage`) |
+
+### Проверки (факты)
+| Проверка | Результат |
+|---|---|
+| `docker compose exec frontend npm run build` (`tsc && vite build`) | **EXIT 0**, `✓ 2244 modules transformed`, `dist/index.html 1.22 kB`, `dist/assets/*.css 29.33 kB`, `dist/assets/*.js 234.64 kB`, `✓ built in 19.32s` |
+| `node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit` | 0 ошибок |
+| `GET /`, `/library`, `/forum`, `/upload`, `/unknown-route` (5173) | **200** (SPA-fallback работает) |
+| `GET /api/materials?page_size=5`, `/api/tree/institutes`, `/api/directory/institutes`, `/api/directory/subjects?limit=5`, `/api/threads` | **200** |
+| трансформация модулей `App/labels/AiSearchWidget/MaterialCard/LibraryPage/HomePage` | **200**, ошибок нет |
+| `docker compose logs frontend --tail 40` | чисто (только старт Vite, без ошибок HMR/TS) |
+
 ## 2026-12-10 — Надёжный LLM-фолбэк DeepSeek ↔ GigaChat (backend + scraper)
 
 Ветка: `feature/scraper`. Миграции не требовались. Контейнеры `backend`, `worker`, `scraper`

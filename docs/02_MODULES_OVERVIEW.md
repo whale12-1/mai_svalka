@@ -84,12 +84,25 @@
 | `collector.py` | `sync_source`/`sync_all`, `listen`, `probe`, `wait_mode` |
 
 ## frontend (`frontend/src`)
-React 18 + Vite + Tailwind. Страницы: `SearchPage` (библиотека), `MaterialPage`,
-`UploadPage`, `ForumPage`, `CreateThreadPage`, `ThreadPage`.
+React 18.3 + Vite 5.4 + Tailwind 3.4 + `lucide-react` (Фаза 4.1, дизайн-система
+«MAI Aerospace UI»: токены в `tailwind.config.js`, классы `.tech-*` в `src/index.css`).
+
+Структура:
+`api.ts` (типизированный `request<T>()`: `ApiError`, `AbortController`, разбор FastAPI `detail`,
+`getDownloadUrl`), `lib/labels.ts` (русские метки типов/статусов, `FORUM_CATEGORIES`,
+`formatBytes`, `formatDiscipline` — скрывает `new_subject`), `components/`
+(`ErrorBoundary`, `ToastProvider`, `Skeleton`, `MaterialCard`, `AiSearchWidget`).
+
+Страницы/роуты: `/` — `HomePage` (hero + `AiSearchWidget` + живые счётчики из `/tree/institutes`),
+`/library` — `LibraryPage` (каталог `GET /materials`, фильтры в URL), `/m/:id` — `MaterialPage`,
+`/upload` — `UploadPage`, `/forum` — `ForumPage`, `/forum/new` — `CreateThreadPage`,
+`/forum/:id` — `ThreadPage`, `*` — `NotFoundPage`.
 Прокси `/api/*` → `http://backend:8000/*` (префикс `/api` срезается).
-`UploadPage`: типы материалов включают `homework` («ДЗ») и `coursework` («Курсовая»).
-UI «Преподаватели»/«Дерево знаний» пока отсутствует — данные доступны через API/Swagger
-(`/tree/*`).
+`UploadPage`: типы материалов включают `homework` («ДЗ») и `coursework` («Курсовая»),
+отправляет `institute_id`/`subject_id`/`discipline`, превалидация файлов ≤50 МБ.
+UI «Преподаватели»/«Дерево знаний» (карточки досье, вкладки типов, переход
+институт → предмет → преподаватель) пока отсутствует — данные доступны через API/Swagger
+(`/tree/*`, `/teachers/*`).
 
 
 ## bot (`backend/app/bot.py`)

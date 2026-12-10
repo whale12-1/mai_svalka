@@ -1,129 +1,359 @@
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { uploadMaterial } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { ArrowLeft, FileUp, Plus, Trash2, UploadCloud } from "lucide-react";
+import {
+  getInstitutes,
+  getSubjects,
+  isAbortError,
+  uploadMaterial,
+  type Institute,
+  type Subject,
+} from "../api";
+import { MATERIAL_TYPE_OPTIONS, formatBytes } from "../lib/labels";
+import { useToast } from "../components/ToastProvider";
+
+const MAX_FILE_MB = 50;
+const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
+const ACCEPT = ".pdf,.doc,.docx,.txt,.md,.zip,.rar,.7z,.py,.cpp,.ipynb";
+
+const EMPTY_FORM = { title: "", description: "", type: "lab", teacher: "" };
 
 export default function UploadPage() {
   const navigate = useNavigate();
+  const toast = useToast();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [files, setFiles] = useState<File[]>([]);
+  const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const [form, setForm] = useState({
-    title: "",
-    description: "",
-    discipline: "",
-    type: "lab",
-  });
-  const [files, setFiles] = useState<FileList | null>(null);
+  const [institutes, setInstitutes] = useState<Institute[]>([]);
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [instituteId, setInstituteId] = useState("");
+  const [subjectId, setSubjectId] = useState("");
+  const [subjectMode, setSubjectMode] = useState<"select" | "manual">("select");
+  const [manualSubject, setManualSubject] = useState("");
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!form.title) return setError("Введите название");
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all([
+      getInstitutes(controller.signal),
+      getSubjects({ limit: 500 }, controller.signal),
+    ])
+      .then(([instituteList, subjectList]) => {
+        setInstitutes(instituteList);
+        setSubjects(subjectList);
+      })
+      .catch((requestError) => {
+        if (!isAbortError(requestError)) {
+          console.warn("[upload] справочники недоступны", requestError);
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  const addFiles = (incoming: FileList | null) => {
+    if (!incoming || incoming.length === 0) return;
+
+    const accepted: File[] = [];
+    const rejected: string[] = [];
+    for (const file of Array.from(incoming)) {
+      if (file.size > MAX_FILE_BYTES) rejected.push(file.name);
+      else accepted.push(file);
+    }
+
+    if (rejected.length > 0) {
+      toast.error(`Файл больше ${MAX_FILE_MB} МБ: ${rejected.join(", ")}`);
+    }
+    if (accepted.length > 0) {
+      setFiles((prev) => [...prev, ...accepted]);
+    }
+  };
+
+  const removeFile = (index: number) => {
+    setFiles((prev) => prev.filter((_, fileIndex) => fileIndex !== index));
+  };
+
+  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragging(false);
+    addFiles(event.dataTransfer.files);
+  };
+
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+
+    if (!form.title.trim()) {
+      setError("Введите название материала");
+      return;
+    }
+
     setLoading(true);
     setError("");
 
+    const subject = subjects.find((item) => String(item.id) === subjectId);
+    const discipline =
+      subjectMode === "select" ? (subject?.canonical_name ?? "") : manualSubject.trim();
+    const institute = institutes.find((item) => String(item.id) === instituteId);
+
     const data = new FormData();
-    data.append("title", form.title);
-    data.append("description", form.description);
-    data.append("discipline", form.discipline);
+    data.append("title", form.title.trim());
+    data.append("description", form.description.trim());
     data.append("type", form.type);
-    
-    if (files) {
-      for (let i = 0; i < files.length; i++) {
-        data.append("files", files[i]);
-      }
+    if (form.teacher.trim()) data.append("teacher", form.teacher.trim());
+    if (discipline) data.append("discipline", discipline);
+    if (subjectMode === "select" && subjectId) data.append("subject_id", subjectId);
+    if (institute) {
+      data.append("institute_id", String(institute.id));
+      data.append("institute", institute.name);
     }
+    files.forEach((file) => data.append("files", file));
 
     try {
-      await uploadMaterial(data);
-      navigate("/");
-    } catch (err: any) {
-      setError(err.message || "Ошибка при загрузке.");
+      const created = await uploadMaterial(data);
+      toast.success("Материал загружен и отправлен в обработку");
+      setFiles([]);
+      setForm(EMPTY_FORM);
+      const target = created && Number.isFinite(created.id) ? `/m/${created.id}` : "/library";
+      navigate(target);
+    } catch (requestError) {
+      const message =
+        requestError instanceof Error ? requestError.message : "Ошибка при загрузке материала";
+      setError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="max-w-2xl mx-auto px-4 py-10">
-      <div className="bg-white border border-gray-200 rounded-xl p-8 shadow-sm">
-        <h1 className="text-2xl font-bold mb-6">Загрузить материал</h1>
-        {error && <div className="mb-6 p-4 bg-red-50 text-red-700 border border-red-200 rounded-lg">{error}</div>}
-        
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Название *</label>
-            <input 
-              type="text" 
-              value={form.title} 
-              onChange={e => setForm({...form, title: e.target.value})}
-              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              placeholder="Например: Лабораторная работа №3"
-            />
+    <div className="mx-auto max-w-3xl px-5 py-12 sm:px-8">
+      <Link
+        to="/library"
+        className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim transition-colors hover:text-cyan"
+      >
+        <ArrowLeft size={13} />
+        В библиотеку
+      </Link>
+
+      <p className="tech-kicker mt-5">03 / ЗАГРУЗКА</p>
+      <h1 className="mt-2 text-3xl font-bold tracking-tight text-ink">Загрузить материал</h1>
+      <p className="mt-2 max-w-xl text-sm leading-relaxed text-ink-muted">
+        Файл попадёт в каталог и в ИИ-поиск после индексации. Ограничение — {MAX_FILE_MB} МБ
+        на один файл.
+      </p>
+
+      <form onSubmit={handleSubmit} className="mt-6 tech-panel space-y-5 p-5 sm:p-6">
+        {error && (
+          <div className="border border-signal-red/40 bg-signal-red/5 px-3 py-2.5 text-sm text-signal-red">
+            {error}
           </div>
+        )}
+
+        <label className="block">
+          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+            Название *
+          </span>
+          <input
+            value={form.title}
+            onChange={(event) => setForm({ ...form, title: event.target.value })}
+            className="tech-input"
+            placeholder="Например: Лабораторная работа №3"
+            maxLength={300}
+            required
+          />
+        </label>
+
+        <label className="block">
+          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+            Описание
+          </span>
+          <textarea
+            value={form.description}
+            onChange={(event) => setForm({ ...form, description: event.target.value })}
+            className="tech-input min-h-[96px] resize-y"
+            placeholder="Кратко опишите, что внутри"
+          />
+        </label>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Институт
+            </span>
+            <select
+              value={instituteId}
+              onChange={(event) => setInstituteId(event.target.value)}
+              className="tech-input"
+            >
+              <option value="">Не указан</option>
+              {institutes.map((institute) => (
+                <option key={institute.id} value={institute.id}>
+                  №{institute.number} · {institute.short_name || institute.name}
+                </option>
+              ))}
+            </select>
+          </label>
 
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Описание</label>
-            <textarea 
-              value={form.description} 
-              onChange={e => setForm({...form, description: e.target.value})}
-              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none min-h-[100px]"
-              placeholder="Кратко опишите, что внутри..."
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Дисциплина</label>
-              <input 
-                type="text" 
-                value={form.discipline} 
-                onChange={e => setForm({...form, discipline: e.target.value})}
-                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                placeholder="Матанализ"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Тип</label>
-              <select 
-                value={form.type} 
-                onChange={e => setForm({...form, type: e.target.value})}
-                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                Предмет
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSubjectMode((current) => (current === "select" ? "manual" : "select"))
+                }
+                className="font-mono text-[10px] uppercase tracking-[0.08em] text-cyan transition-colors hover:text-ink"
               >
-                <option value="lab">Лабораторная</option>
-                <option value="lecture">Лекция</option>
-                <option value="test">Тест</option>
-                <option value="exam">Экзамен</option>
-                <option value="report">Отчёт</option>
-                <option value="homework">ДЗ</option>
-                <option value="coursework">Курсовая</option>
-                <option value="other">Другое</option>
-              </select>
+                {subjectMode === "select" ? "Ввести вручную" : "Выбрать из списка"}
+              </button>
             </div>
-          </div>
-
-          <div className="border-2 border-dashed border-gray-300 rounded-lg p-6 text-center hover:bg-gray-50 transition-colors">
-            <label className="cursor-pointer">
-              <span className="text-blue-600 font-medium">Нажмите, чтобы выбрать файлы</span>
-              <span className="text-gray-500 block text-sm mt-1">(можно несколько)</span>
-              <input 
-                type="file" 
-                multiple
-                onChange={e => setFiles(e.target.files)}
-                className="hidden"
+            {subjectMode === "select" ? (
+              <select
+                value={subjectId}
+                onChange={(event) => setSubjectId(event.target.value)}
+                className="tech-input"
+              >
+                <option value="">Не указан</option>
+                {subjects.map((subject) => (
+                  <option key={subject.id} value={subject.id}>
+                    {subject.canonical_name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                value={manualSubject}
+                onChange={(event) => setManualSubject(event.target.value)}
+                className="tech-input"
+                placeholder="Например: Теория вероятностей"
+                maxLength={200}
               />
-            </label>
-            {files && <p className="mt-3 text-sm text-green-600 font-medium">Выбрано файлов: {files.length}</p>}
+            )}
           </div>
 
-          <button 
-            type="submit" 
-            disabled={loading}
-            className="w-full py-3 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors mt-2"
+          <label className="block">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Тип материала
+            </span>
+            <select
+              value={form.type}
+              onChange={(event) => setForm({ ...form, type: event.target.value })}
+              className="tech-input"
+            >
+              {MATERIAL_TYPE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Преподаватель
+            </span>
+            <input
+              value={form.teacher}
+              onChange={(event) => setForm({ ...form, teacher: event.target.value })}
+              className="tech-input"
+              placeholder="Например: Афонин А.А."
+              maxLength={200}
+            />
+          </label>
+        </div>
+
+        <div>
+          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+            Файлы
+          </span>
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => inputRef.current?.click()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                inputRef.current?.click();
+              }
+            }}
+            onDragOver={(event) => {
+              event.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={handleDrop}
+            className={`flex cursor-pointer flex-col items-center justify-center gap-2 border-2 border-dashed px-4 py-8 text-center transition-colors ${
+              dragging
+                ? "border-cyan bg-cyan/5"
+                : "border-line hover:border-line-strong hover:bg-surface-2"
+            }`}
           >
-            {loading ? "Загрузка..." : "Опубликовать"}
+            <UploadCloud size={22} className="text-cyan" />
+            <p className="text-sm font-medium text-ink">
+              Перетащите файлы или нажмите, чтобы выбрать
+            </p>
+            <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+              PDF · DOC · DOCX · TXT · MD · ZIP · RAR · 7Z · PY · CPP · IPYNB
+            </p>
+            <input
+              ref={inputRef}
+              type="file"
+              multiple
+              accept={ACCEPT}
+              className="hidden"
+              onChange={(event) => {
+                addFiles(event.target.files);
+                event.target.value = "";
+              }}
+            />
+          </div>
+
+          {files.length > 0 && (
+            <ul className="mt-3 space-y-2">
+              {files.map((file, index) => (
+                <li
+                  key={`${file.name}-${index}`}
+                  className="flex items-center justify-between gap-3 border border-line bg-surface-2 px-3 py-2"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <FileUp size={14} className="shrink-0 text-cyan" />
+                    <span className="truncate text-xs text-ink">{file.name}</span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-3">
+                    <span className="font-mono text-[10px] text-ink-dim">
+                      {formatBytes(file.size)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeFile(index)}
+                      aria-label={`Убрать ${file.name}`}
+                      className="text-ink-dim transition-colors hover:text-signal-red"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+          <p className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+            <Plus size={11} />
+            Файлов: {files.length}
+          </p>
+          <button type="submit" disabled={loading} className="tech-btn-primary">
+            <UploadCloud size={15} />
+            {loading ? "Загрузка…" : "Опубликовать"}
           </button>
-        </form>
-      </div>
+        </div>
+      </form>
     </div>
   );
 }

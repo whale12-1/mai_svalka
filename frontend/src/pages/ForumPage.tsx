@@ -1,90 +1,199 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { getThreads } from "../api";
-
-const CATEGORIES = [
-  { id: "free", label: "Свободное общение", short: "ОБЩЕНИЕ", icon: "✳", code: "01", color: "cyan", description: "Обсуждения обо всём" },
-  { id: "teachers", label: "Преподаватели", short: "ПРЕПОДАВАТЕЛИ", icon: "⌁", code: "02", color: "violet", description: "Вопросы и отзывы" },
-  { id: "solutions", label: "Разбор решений", short: "РАЗБОР РЕШЕНИЙ", icon: "⌘", code: "03", color: "orange", description: "Задачи вместе" },
-  { id: "specific_people", label: "Конкретные люди", short: "ЛЮДИ", icon: "◎", code: "04", color: "green", description: "Поиск и обсуждения" },
-];
+import { ArrowRight, MessageSquare, Plus, RefreshCw } from "lucide-react";
+import { getThreads, isAbortError, type Thread } from "../api";
+import { FORUM_CATEGORIES, formatDate } from "../lib/labels";
+import { ThreadListSkeleton } from "../components/Skeleton";
 
 export default function ForumPage() {
-  const [threads, setThreads] = useState<any[]>([]);
-  const [activeCategory, setActiveCategory] = useState<string>("free");
+  const [activeCategory, setActiveCategory] = useState<string>(FORUM_CATEGORIES[0].id);
+  const [threads, setThreads] = useState<Thread[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
+  // Мягкая загрузка: список не сносится в «Загрузка…», а гаснет через opacity.
   useEffect(() => {
+    const controller = new AbortController();
     setLoading(true);
-    getThreads(activeCategory)
-      .then(setThreads)
-      .catch(console.error)
-      .finally(() => setLoading(false));
-  }, [activeCategory]);
+    setError(null);
 
-  const active = CATEGORIES.find(c => c.id === activeCategory);
+    getThreads(activeCategory, controller.signal)
+      .then(setThreads)
+      .catch((requestError) => {
+        if (isAbortError(requestError)) return;
+        setThreads([]);
+        setError(
+          requestError instanceof Error ? requestError.message : "Не удалось загрузить темы",
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [activeCategory, reloadKey]);
+
+  const active =
+    FORUM_CATEGORIES.find((category) => category.id === activeCategory) ?? FORUM_CATEGORIES[0];
+  const showSkeleton = loading && threads.length === 0;
 
   return (
-    <div className="forum-page">
-      <div className="forum-heading-row">
+    <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <div className="forum-kicker"><span /> STUDENT DUMP / COMMUNITY</div>
-          <h1>Форум <span>сообщества</span></h1>
-          <p>Выбирай направление и подключайся к обсуждению.</p>
+          <p className="tech-kicker flex items-center gap-2">
+            <span className="h-1.5 w-1.5 rounded-full bg-cyan shadow-[0_0_10px_#38bdf8]" />
+            STUDENT DUMP / COMMUNITY
+          </p>
+          <h1 className="mt-3 text-3xl font-bold tracking-tight text-ink sm:text-4xl">
+            Форум <span className="text-cyan">сообщества</span>
+          </h1>
+          <p className="mt-2 text-sm text-ink-muted">
+            Выбирай направление и подключайся к обсуждению.
+          </p>
         </div>
-        <Link to="/forum/new" className="forum-create-button"><span>＋</span> Создать тему</Link>
+        <Link to="/forum/new" className="tech-btn-primary">
+          <Plus size={15} />
+          Создать тему
+        </Link>
       </div>
 
-      <section className="forum-categories" aria-label="Разделы форума">
-        {CATEGORIES.map(c => (
-          <button
-            key={c.id}
-            type="button"
-            onClick={() => setActiveCategory(c.id)}
-            aria-pressed={activeCategory === c.id}
-            className={`forum-category-tile tile-${c.color}${activeCategory === c.id ? " is-active" : ""}`}
-          >
-            <span className="tile-topline"><span>РАЗДЕЛ / {c.code}</span><span className="tile-indicator" /></span>
-            <span className="tile-icon" aria-hidden="true">{c.icon}</span>
-            <span className="tile-title">{c.label}</span>
-            <span className="tile-description">{c.description}</span>
-            <span className="tile-arrow" aria-hidden="true">↗</span>
-          </button>
-        ))}
+      <section
+        className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
+        aria-label="Разделы форума"
+      >
+        {FORUM_CATEGORIES.map((category) => {
+          const Icon = category.icon;
+          const isActive = category.id === activeCategory;
+          return (
+            <button
+              key={category.id}
+              type="button"
+              onClick={() => setActiveCategory(category.id)}
+              aria-pressed={isActive}
+              className={`forum-category-tile ${category.tile}${isActive ? " is-active" : ""}`}
+            >
+              <span className="relative z-[1] flex w-full items-center justify-between font-mono text-[9px] uppercase tracking-[0.13em] text-ink-dim">
+                <span>РАЗДЕЛ / {category.code}</span>
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    background: "var(--tile)",
+                    boxShadow: "0 0 10px var(--tile)",
+                    opacity: isActive ? 1 : 0.55,
+                  }}
+                />
+              </span>
+
+              <span
+                className="relative z-[1] mt-4 grid h-11 w-11 place-items-center border"
+                style={{
+                  color: "var(--tile)",
+                  borderColor: "rgba(var(--tile-rgb), 0.45)",
+                  background: "rgba(var(--tile-rgb), 0.09)",
+                }}
+              >
+                <Icon size={20} />
+              </span>
+
+              <span className="relative z-[1] mt-3 text-sm font-bold text-ink">
+                {category.label}
+              </span>
+              <span className="relative z-[1] mt-1 text-[11px] text-ink-muted">
+                {category.description}
+              </span>
+
+              <ArrowRight
+                size={16}
+                className="absolute bottom-3.5 right-4 z-[1] opacity-80"
+                style={{ color: "var(--tile)" }}
+              />
+            </button>
+          );
+        })}
       </section>
 
-      <section className="forum-topics">
-        <div className="forum-topics-heading">
+      <section className="mt-10">
+        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-line pb-3">
           <div>
-            <div className="forum-kicker">АКТИВНЫЙ РАЗДЕЛ / {active?.code}</div>
-            <h2>{active?.label}</h2>
+            <p className="tech-kicker">АКТИВНЫЙ РАЗДЕЛ / {active.code}</p>
+            <h2 className="mt-2 text-xl font-bold text-ink">{active.label}</h2>
           </div>
-          <span className="forum-topic-count">{loading ? "ЗАГРУЗКА…" : `${threads.length} ТЕМ`}</span>
+          <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+            {showSkeleton ? "Загрузка…" : `${threads.length} тем`}
+          </span>
         </div>
 
-        {loading ? (
-          <div className="forum-empty-state">Загружаем обсуждения…</div>
-        ) : threads.length === 0 ? (
-          <div className="forum-empty-state">
-            <span className="empty-state-symbol">＋</span>
-            <strong>Пока здесь тихо</strong>
-            <span>В этом разделе ещё нет тем. Создай первую и начни обсуждение.</span>
-            <Link to="/forum/new">Создать первую тему <span>↗</span></Link>
-          </div>
-        ) : (
-          <div className="forum-thread-list">
-            {threads.map(t => (
-              <Link key={t.id} to={`/forum/${t.id}`} className="forum-thread-card">
-                <span className="thread-mark">↗</span>
-                <span className="thread-content">
-                  <strong>{t.title}</strong>
-                  <span>Создано: {new Date(t.created_at).toLocaleDateString("ru-RU")}</span>
-                </span>
-                <span className="thread-replies">{t.posts?.length || 0} ответов</span>
+        <div className="mt-4">
+          {showSkeleton && <ThreadListSkeleton count={3} />}
+
+          {error && (
+            <div className="tech-panel border-signal-red/40 p-4">
+              <p className="text-sm text-signal-red">{error}</p>
+              <button
+                type="button"
+                onClick={() => setReloadKey((value) => value + 1)}
+                className="tech-btn-ghost mt-3 text-xs"
+              >
+                <RefreshCw size={13} />
+                Повторить
+              </button>
+            </div>
+          )}
+
+          {!showSkeleton && !error && threads.length === 0 && (
+            <div className="tech-panel border-dashed px-6 py-12 text-center">
+              <span className="mx-auto grid h-11 w-11 place-items-center border border-cyan/35 text-cyan">
+                <Plus size={20} />
+              </span>
+              <p className="mt-4 text-sm font-semibold text-ink">Пока здесь тихо</p>
+              <p className="mx-auto mt-2 max-w-sm text-xs leading-relaxed text-ink-muted">
+                В этом разделе ещё нет тем. Создай первую — и обсуждение появится здесь.
+              </p>
+              <Link to="/forum/new" className="tech-btn-primary mt-5 text-xs">
+                Создать первую тему
+                <ArrowRight size={13} />
               </Link>
-            ))}
-          </div>
-        )}
+            </div>
+          )}
+
+          {threads.length > 0 && (
+            <div
+              aria-busy={loading}
+              className={`grid gap-2.5 transition-opacity duration-150 ${
+                loading ? "pointer-events-none opacity-60" : "opacity-100"
+              }`}
+            >
+              {threads.map((thread) => (
+                <Link
+                  key={thread.id}
+                  to={`/forum/${thread.id}`}
+                  className="tech-card group flex flex-wrap items-center gap-4 p-4"
+                >
+                  <span className="grid h-9 w-9 shrink-0 place-items-center border border-cyan/30 bg-[#0B172B] text-cyan">
+                    <MessageSquare size={15} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-semibold text-ink">
+                      {thread.title}
+                    </span>
+                    <span className="mt-1 block font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                      Создано {formatDate(thread.created_at)}
+                    </span>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-cyan">
+                    Открыть обсуждение
+                    <ArrowRight
+                      size={13}
+                      className="transition-transform group-hover:translate-x-0.5"
+                    />
+                  </span>
+                </Link>
+              ))}
+            </div>
+          )}
+        </div>
       </section>
     </div>
   );

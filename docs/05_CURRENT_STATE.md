@@ -40,6 +40,52 @@
 использован первым, `GIGACHAT_FALLBACK_BASE_URL` можно опустить в `""`.
 
 
+## 0.2 Фаза 4.1 — фронтенд: дизайн-система «MAI Aerospace UI» (2026-12-10)
+
+Backend/БД/`.env`/`worker`/`scraper`/`docker-compose.yml` не изменялись. Контейнеры не
+пересоздавались; `frontend` — dev-сервер Vite 5.4.21. Добавлен `lucide-react@^1.89.0`
+(установка внутри контейнера падала на `EACCES`/`rename` Windows bind-mount, пакет поставлен
+npm хоста в тот же `frontend/node_modules`).
+
+| Проверка | Результат |
+|---|---|
+| `docker compose exec frontend npm run build` (`tsc && vite build`) | **EXIT 0**, `2244 modules transformed`, `✓ built in 19.32s`; `dist/index.html 1.22 kB`, CSS 29.33 kB, JS 234.64 kB |
+| `tsc --noEmit` | 0 ошибок |
+| `GET /`, `/library`, `/forum`, `/upload`, `/unknown-route` | **200** (SPA-fallback) |
+| `GET /api/materials?page_size=5`, `/api/tree/institutes`, `/api/directory/institutes`, `/api/directory/subjects?limit=5`, `/api/threads` | **200** |
+| `docker compose logs frontend --tail 40` | чисто, без ошибок HMR/TS |
+
+Что закрыто из аудита Фазы 4.0:
+1. **«Кнопки не нажимаются»**: мёртвый `Link to="/"` («Библиотека») заменён отдельным `/library`;
+   битый `href="#search"` заменён прокруткой + фокусом инпута; после загрузки материала — переход
+   на `/m/{id}` с toast (раньше материал «исчезал» на главной); добавлен `path="*"` → 404-экран.
+2. **Белый экран** от `m.files.map` на `{detail: "Not Found"}` — `api.ts` проверяет `res.ok`,
+   страница материала показывает аккуратную ошибку.
+3. **Мигание**: `ThreadPage` не вызывает `setLoading(true)` при отправке ответа; `ForumPage`
+   гасит список через `opacity-60` + `AbortController`; «Ничего не найдено» появляется только
+   при `!loading && searched`.
+4. **Лживый «0 ответов»** и дубли категорий — убраны, `FORUM_CATEGORIES` в `lib/labels.ts`.
+5. **`position: sticky` шапки** починен (`overflow-x: clip` вместо `hidden`), favicon 404 закрыт
+   inline SVG, PNG-hero (2.17 МБ) больше не вызывает скачка вёрстки.
+6. **Стили**: удалены все 15 `!important`-правил; единые токены Tailwind + `.tech-*` классы.
+7. **Устойчивость**: `ErrorBoundary`, toast-уведомления, скелетоны, отмена запросов.
+
+Ограничения API, из-за которых UI сделан иначе, чем хотелось бы (правки бэкенда вне Фазы 4.1):
+* `GET /search/ai` → `sources` — **только названия документов**, без `id`, поэтому плашки
+  «Источники» не кликабельны (ссылка на `/m/:id` появится, когда API начнёт отдавать id);
+* `teachers` в ответе ИИ — `{id, full_name, aliases}`, **кафедры нет** → чипсы без кафедры;
+* `/directory/subjects` не фильтруется по институту (только `department_code`) → селект предметов
+  глобальный;
+* `GET /search` не принимает `institute_id/subject_id` → каталог и виджет работают через
+  `GET /materials` (у него есть ID-фильтры и `total`), `searchMaterials()` сохранён в `api.ts`;
+* `GET /search` отдаёт nullable `materials.discipline` в обязательное поле `discipline: str`
+  (`schemas.py`) — потенциальный 500 на материале без дисциплины; фронт показывает toast, но
+  исправление нужно в бэкенде.
+
+Следующее по фронтенду: страницы `/teachers` и дерева знаний (`/tree/institutes` →
+`/tree/institutes/{id}/subjects` → `/tree/subjects/{id}/teachers` → `/tree/teachers/{id}/card`),
+кликабельные источники ИИ (после добавления `id` в `sources`).
+
 ## 0. Фаза 4.0 — доводка бэкенда и БД (2026-12-10)
 
 Миграция **`d9a4c1b7e2f5`**: `materials.error_message`, CHECK `ck_materials_status`,
@@ -253,7 +299,9 @@
 4. Корневой сертификат Минцифры в образы `scraper`/`backend` → убрать `verify_ssl: false`
    и `verify=False` в `ingest_approved`.
 5. Письменное разрешение МАИ на `files.mai.ru` → включить источник 59 (`robots_ignore_paths`).
-6. UI дерева знаний и досье на фронтенде (`/tree/*` уже отдаёт готовые данные).
+6. UI дерева знаний и досье на фронтенде (`/tree/*` уже отдаёт готовые данные): в Фазе 4.1
+   сделаны библиотека-каталог и ИИ-виджет; остались страницы `/teachers` и
+   «институт → предмет → преподаватель → материалы».
 7. ГИБРИД: при росте библиотеки — GIN на `teachers.aliases`, индексы `(teacher_id, created_at DESC)`,
    пересмотр размера чанков (600 символов даёт 500–900 чанков на пособие).
 8. **GigaChat**: официальный host `gigachat.devices.sberbank.ru/api/v1` для текущих
