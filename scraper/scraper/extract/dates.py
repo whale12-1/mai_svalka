@@ -1,4 +1,4 @@
-"""Парсинг дат из отзывов (русские форматы + ISO)."""
+"""Парсинг дат из отзывов (русские форматы, ISO и «только год»)."""
 from __future__ import annotations
 
 import re
@@ -12,6 +12,8 @@ MONTHS = {
 _NUMERIC = re.compile(r"(\d{1,2})[./](\d{1,2})[./](\d{2,4})")
 _ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _TEXTUAL = re.compile(r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})", re.IGNORECASE)
+# «2020 г.», «весна 2007» — сайты отзывов часто публикуют только год.
+_YEAR_ONLY = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
 
 
 def parse_date(value: str | None) -> date | None:
@@ -44,4 +46,13 @@ def parse_date(value: str | None) -> date | None:
                 return date(int(match.group(3)), month, int(match.group(1)))
             except ValueError:
                 return None
+
+    # Точная дата неизвестна: берём 1 января, чтобы отзыв всё равно попал
+    # в хронологию (сортировка «свежие сверху» работает по году).
+    match = _YEAR_ONLY.search(text)
+    if match:
+        try:
+            return date(int(match.group(1)), 1, 1)
+        except ValueError:
+            return None
     return None

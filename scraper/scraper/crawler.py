@@ -11,6 +11,7 @@ from .ai.classifier import SubjectMatcher, classify_material
 from .ai.client import GigaChatJSON
 from .extract.attachments import FileTooLarge, UnsupportedAttachment, download_attachment
 from .extract.html_to_markdown import content_hash, extract_text
+from .extract.links import collect_links
 from .extract.urls import canonicalize_url
 from .fetching import RobotsCache, fetch_page, make_client
 from .logging_setup import get_logger
@@ -163,6 +164,32 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
         logger.warning("Ошибка обработки файла %s: %s", candidate.url, exc)
 
 
+def _enqueue_links(
+    adapter,
+    page,
+    frontier: deque[tuple[str, int]],
+    seen_urls: set[str],
+    depth: int,
+    max_depth: int,
+) -> int:
+    """Кладёт в очередь ссылки страницы (в т.ч. когда контент не изменился).
+
+    Нужен для двухуровневого обхода: даже если список преподавателей не менялся
+    по хэшу, на нём могли появиться новые карточки — без этого шага
+    инкрементальный сбор «слепнет» после первого прогона.
+    """
+    if depth + 1 > max_depth:
+        return 0
+    added = 0
+    for link, _text in collect_links(page.soup, page.final_url):
+        if link in seen_urls or not adapter.should_follow(link):
+            continue
+        seen_urls.add(link)
+        frontier.append((link, depth + 1))
+        added += 1
+    return added
+
+
 def ingest_approved(ctx: CrawlContext, client) -> int:
     """Отправляет в библиотеку ранее одобренные элементы (в т.ч. одобренные вручную)."""
     from .pipeline.materials import ingest_file
@@ -245,8 +272,12 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
             robots = RobotsCache(client, settings.user_agent)
             frontier: deque[tuple[str, int]] = deque()
 
+            # Некоторые сайты (institutes.mai.ru) отдают разный контент для `/p` и `/p/`.
+            keep_slash = bool(adapter.config.get("keep_trailing_slash"))
             for seed in adapter.seed_urls():
-                canonical = canonicalize_url(seed, source["base_url"])
+                canonical = canonicalize_url(
+                    seed, source["base_url"], keep_trailing_slash=keep_slash
+                )
                 if canonical and canonical not in seen_urls:
                     seen_urls.add(canonical)
                     frontier.append((canonical, 0))
@@ -283,6 +314,8 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
 
                 if previous and previous.get("content_hash") == digest:
                     ctx.stats.items_skipped += 1
+                    # Контент не изменился, но новые карточки могли появиться.
+                    _enqueue_links(adapter, page, frontier, seen_urls, depth, max_depth)
                     repository.upsert_page(
                         source_id=source_id,
                         url=url,

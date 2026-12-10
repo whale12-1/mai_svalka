@@ -190,3 +190,54 @@
 ### Новое: документация
 `docs/00_INDEX.md`, `docs/01_ARCHITECTURE.md`, `docs/02_MODULES_OVERVIEW.md`,
 `docs/03_CHANGELOG.md`, `docs/04_SCRAPER_SPEC.md`, `docs/05_CURRENT_STATE.md`, `.clinerules`.
+
+## Фаза 2.5 — боевой запуск сбора реальных знаний МАИ (2026-12-10)
+
+### 1. Разведка сайтов (из контейнера `scraper`, вежливо: 1–3 GET на домен)
+
+| Сайт | Результат разведки |
+|---|---|
+| `mai-sten.online` | **200**, `charset=windows-1251`, TLS ок, JS не нужен, Cloudflare нет. Каталог `/prepods/<факультет>/` → карточки `/prepods/<ф>/<slug>/` (anchor-текст = «Фамилия Имя Отчество»). На карточке ФИО в `<big><font><b>` в порядке «Имя Отчество Фамилия», кафедра — в `<small><font>` с меткой `<b>Кафедра:</b>`, отзывы — блоки `<small>` с `<b>Автор:/Источник:/Опубликовано:</b>`, текст идёт после `</small>`. **CSS-классов у контента нет** (legacy `<center>`, `<table>`, `<noindex>`). robots.txt целевые пути разрешает. |
+| `mai-sten.online/info/handbook/` | **200**, «Маёвский словарь» (22 667 символов) → `knowledge_articles` |
+| `institutes.mai.ru/control/staff-304/` | **200** только с `verify_ssl: false` (нет корневого сертификата Минцифры). `article > table.data-table`: `№ | ФИО | Должность | Ученая степень | Ученое звание`; ФИО — ссылка на `mai.ru/.../ppc.php?guid=…`. **Без завершающего `/` тот же URL отдаёт страницу института, а не список преподавателей.** |
+| `institutes.mai.ru/control/305_books/` | **200**, библиография (10 577 символов), **ссылок на PDF/DOC нет** → это статья, а не файлы |
+| `institutes.mai.ru/control/307-staff/` | **200**, карточная вёрстка: ФИО в заголовках `h2/h3`, таблицы `data-table` нет |
+| `studzona.com/teacher/univer/1199` | **200**, UTF-8, без JS/капчи: список `div.swiper-slide.block > a[href^="/teacher/"]`, карточка `h1` + `div.ks-review` (`.ks-text`, `.ks-review-meta`) |
+| `professorrating.org/ru/university/137` | **403** («Forbidden») для UA проекта, `curl` и Chrome; 200 отдаётся только при UA Googlebot → **не подключаем** (UA не подделываем). Селекторы зафиксированы в `seed/sources.yaml` на будущее |
+
+### 2. Новое
+
+| Файл | Зачем |
+|---|---|
+| `scraper/fixtures/mai_sten/card_abgaryan.html` | реальная карточка mai-sten (фрагмент, UTF-8, комментарии `subscribeBegin/End` сохранены) |
+| `scraper/fixtures/mai_sten/list_faculty_03.html` | реальные ссылки каталога факультета №3 |
+| `scraper/fixtures/studzona/card_malik.html` | карточка studzona с отзывом |
+| `scraper/fixtures/studzona/list_univer_1199.html` | список преподавателей МАИ (6 карточек) |
+| `scraper/fixtures/institutes/staff304.html` | таблица преподавателей кафедры 304 (34 строки) |
+| `scraper/tests/test_adapters_real_sites.py` | **16 тестов** на реальной вёрстке: двухуровневый обход, `meta_blocks`, кафедра, кэш «ссылка→ФИО», `keep_trailing_slash`, `decode_html`, год-даты, карточная вёрстка |
+
+### 3. Изменено
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/teacher_reviews.py` | `detail_link_regex` + `should_follow` (стартовые URL проходят всегда); кэш «карточка → ФИО из списка»; `page_teacher_selector` + `page_teacher_name_order` (`surname_last` — реверс «Имя Отчество Фамилия»); `page_department_selector` + `department_code_regex` с перебором ВСЕХ узлов (первый `<small>` на живой странице — навигация); `review_mode: meta_blocks`; `_clean_name` (снимает прозвища в скобках); `min_text_chars`; вынесен `_parse_rating` |
+| `scraper/scraper/adapters/mai_official.py` | приоритет `department_code`; `department_code_regex` берёт первую не-`None` группу (нужно для `staff-(\\d{3})|(\\d{3})-staff`); `SCIENCE_DEGREE_RE` приоритетнее звания («кандидат наук» вместо «профессор»); `scan_headings` — извлечение ФИО из заголовков (карточная вёрстка 307-staff) |
+| `scraper/scraper/fetching.py` | `decode_html()`: BOM → charset из заголовка → `<meta charset>` → utf-8 → **cp1251**; страница парсится из раскодированного текста (раньше при отсутствии charset в заголовке кириллица ломалась) |
+| `scraper/scraper/extract/dates.py` | «только год» (`2020 г.`, `весна 2007`) → 1 января соответствующего года |
+| `scraper/scraper/extract/urls.py` | `canonicalize_url(..., keep_trailing_slash=True)` — сохраняет завершающий слэш |
+| `scraper/scraper/crawler.py` | `_enqueue_links()`: ссылки собираются **и с неизменённых страниц** (иначе после первого прогона новые карточки в списке не находились); `keep_trailing_slash` для стартовых URL |
+| `scraper/seed/sources.yaml` | 7 боевых источников с проверенными селекторами; `prepods/03` первым (склейка с институтом №3); professorrating задокументирован как недоступный |
+| `backend/tests/test_material_resolve.py` | тест полностью автономен: создаёт временного преподавателя (с прозвищем), проверяет резолв по ФИО/прозвищу, удаляет в `finally`; демо-записи «Чечиков» больше не нужны |
+| `scraper/tests/test_url_canonicalize.py` | тест `keep_trailing_slash` |
+
+### 4. Данные
+
+* Из локальной БД удалены демо-данные `selftest`: 4 материала + 2 файла, 2 преподавателя (id 3, 5) + 3 отзыва, 1 демо-статья, 2 демо-запуска, 3 источника (`SELFTEST demo`, `SELFTEST reviews`, шаблон `example-reviews.ru`). Справочники сохранены: `institutes=12`, `departments=69`, `subjects=24`.
+* Первый боевой прогон: **191 преподаватель**, **45 отзывов**, **13 статей** (`+9` словарь/гайды mai-sten, `+1` кафедра 305), 40 страниц, 12 запусков — все `status=ok`.
+* Досье DeepSeek: 7 реальных преподавателей, у 2 извлечены прозвища («арчи», «светлый джедай»).
+* Склейка ФИО между сайтами подтверждена: «Афонин Александр Анатольевич» (mai-sten, 3 отзыва) слит с записью кафедры 305 (`institutes.mai.ru`) — получены степень «Кандидат технических наук» и ссылка на профиль `ppc.php`.
+
+### 5. Тесты
+
+`docker compose exec scraper python -m pytest tests -q` → **74 passed** (было 57, добавлено 17).
+`python -m tests.test_material_resolve` → OK, `python -m tests.test_teacher_detect` → OK.

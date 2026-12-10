@@ -17,10 +17,18 @@ DEGREE_RE = re.compile(
     r"(д\.\s?[тфк]\.\s?н\.|к\.\s?[тфк]\.\s?н\.|доктор\s+\w+\s+наук|кандидат\s+\w+\s+наук|доцент|профессор)",
     re.IGNORECASE,
 )
+# Учёная степень важнее звания: «кандидат технических наук» приоритетнее «доцент».
+SCIENCE_DEGREE_RE = re.compile(
+    r"(д\.\s?[тфк]\.\s?н\.|к\.\s?[тфк]\.\s?н\.|доктор\s+\w+\s+наук|кандидат\s+\w+\s+наук)",
+    re.IGNORECASE,
+)
+ACADEMIC_TITLE_RE = re.compile(r"(доцент|профессор)", re.IGNORECASE)
 DEPARTMENT_RE = re.compile(r"кафедра\s*№?\s*([0-9]{2,3}[А-Яа-я]?|И-\d{1,2})", re.IGNORECASE)
 SUBJECT_HINT_RE = re.compile(r"(дисциплин|преподаёт|преподает|читает|курс[ыа]?)", re.IGNORECASE)
 
 MAX_TEACHERS_PER_PAGE = 60
+# Карточная вёрстка (например /control/307-staff/): ФИО вынесено в заголовок.
+HEADING_TAGS = frozenset({"h2", "h3", "h4", "h5"})
 
 
 class MaiOfficialAdapter(UniversalWebAdapter):
@@ -29,17 +37,30 @@ class MaiOfficialAdapter(UniversalWebAdapter):
     name = "mai_official"
 
     def _department_code_from_text(self, text: str) -> str | None:
+        """Код кафедры: явный `department_code` → «кафедра N» в тексте → regex из конфига.
+
+        Для страниц вида `/control/staff-304/` кода в тексте нет, поэтому источник
+        задаёт `department_code_regex: "staff-(\\d{3})|(\\d{3})-staff"` либо
+        фиксированный `department_code`.
+        """
+        static = str(self.config.get("department_code") or "").strip()
+        if static:
+            return static.upper()
+
         match = DEPARTMENT_RE.search(text or "")
         if match:
             return match.group(1).upper()
+
         pattern = self.config.get("department_code_regex")
         if pattern:
             try:
                 found = re.search(pattern, text or "")
-                if found:
-                    return found.group(1).upper()
             except re.error:
                 return None
+            if found:
+                for value in found.groups() or (found.group(0),):
+                    if value:
+                        return str(value).upper()
         return None
 
     def extract_teachers(self, soup, url: str) -> list:
@@ -64,6 +85,8 @@ class MaiOfficialAdapter(UniversalWebAdapter):
 
         rows = list(root.select("tr"))
         rows += list(root.select(self.config.get("teacher_card_selector", ".employee, .person, li")))
+        if self.config.get("scan_headings", True):
+            rows += list(root.select(", ".join(sorted(HEADING_TAGS))))
 
         for row in rows:
             text = row.get_text(" ", strip=True)
@@ -86,7 +109,11 @@ class MaiOfficialAdapter(UniversalWebAdapter):
                 continue
             seen.add(name)
 
-            degree_match = DEGREE_RE.search(text)
+            # У заголовка-карточки учёная степень указана в соседнем тексте.
+            context = text
+            if row.name in HEADING_TAGS and row.parent is not None:
+                context = row.parent.get_text(" ", strip=True)[:400]
+            degree_match = SCIENCE_DEGREE_RE.search(context) or ACADEMIC_TITLE_RE.search(context)
             profile_link = ""
             if teacher_link_pattern:
                 for link in row.select("a"):

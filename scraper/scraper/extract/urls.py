@@ -22,7 +22,7 @@ def _decode_unreserved(text: str) -> str:
     return _UNRESERVED.sub(repl, text)
 
 
-def canonicalize_url(url: str, base: str | None = None) -> str:
+def canonicalize_url(url: str, base: str | None = None, *, keep_trailing_slash: bool = False) -> str:
     """Приводит URL к единому виду.
 
     - только http/https; убирает fragment и трекинг-параметры (utm_*, fbclid...);
@@ -62,9 +62,12 @@ def canonicalize_url(url: str, base: str | None = None) -> str:
         netloc = f"{host}:{port}"
 
     path = _decode_unreserved(parts.path or "/")
+    had_trailing_slash = path.endswith("/")
     path = re.sub(r"/{2,}", "/", path)
     if len(path) > 1:
         path = path.rstrip("/")
+        if keep_trailing_slash and had_trailing_slash:
+            path += "/"
     if not path.startswith("/"):
         path = "/" + path
 

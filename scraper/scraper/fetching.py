@@ -1,7 +1,9 @@
 """HTTP-клиент (один на прогон), robots.txt и загрузка страниц с retry/backoff."""
 from __future__ import annotations
 
+import codecs
 import random
+import re
 import time
 import urllib.robotparser
 from dataclasses import dataclass
@@ -19,6 +21,12 @@ logger = get_logger("fetching")
 RETRY_STATUS = {429, 500, 502, 503, 504}
 MAX_PAGE_BYTES = 5 * 1024 * 1024
 
+_HEADER_CHARSET_RE = re.compile(r"charset\s*=\s*\"?'?([a-zA-Z0-9_\-]+)", re.IGNORECASE)
+_META_CHARSET_RE = re.compile(
+    rb"<meta[^>]+charset\s*=\s*[\"']?\s*([a-zA-Z0-9_\-]+)", re.IGNORECASE
+)
+_META_CHARSET_HEAD_BYTES = 4096
+
 
 @dataclass(slots=True)
 class FetchedPage:
@@ -30,6 +38,45 @@ class FetchedPage:
     html: str
     soup: BeautifulSoup | None
     title: str = ""
+
+
+def decode_html(content: bytes, content_type: str = "") -> str:
+    """Декодирует HTML: BOM → charset из HTTP-заголовка → <meta charset> → utf-8/cp1251.
+
+    Нужен для сайтов вроде mai-sten.online: там кодировка windows-1251 может быть
+    указана как в заголовке, так и только в `<meta>`, а httpx по умолчанию считает
+    всё UTF-8 и портит кириллицу.
+    """
+    if not content:
+        return ""
+
+    if content.startswith(codecs.BOM_UTF8):
+        return content.decode("utf-8-sig", "replace")
+    if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return content.decode("utf-16", "replace")
+
+    declared = ""
+    match = _HEADER_CHARSET_RE.search(content_type or "")
+    if match:
+        declared = match.group(1)
+    if not declared:
+        match = _META_CHARSET_RE.search(content[:_META_CHARSET_HEAD_BYTES])
+        if match:
+            declared = match.group(1).decode("ascii", "ignore")
+
+    if declared:
+        try:
+            return content.decode(declared.strip().lower(), "replace")
+        except LookupError:
+            logger.debug("Неизвестная кодировка %r — определяю автоматически", declared)
+
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+
+    # Русскоязычные сайты без объявленной кодировки почти всегда windows-1251.
+    return content.decode("cp1251", "replace")
 
 
 def make_client(settings: Settings, verify: bool | None = None) -> httpx.Client:
@@ -120,7 +167,9 @@ def fetch_page(
         if content_type and "html" not in content_type and "xml" not in content_type:
             return None
 
-        soup = BeautifulSoup(response.text, "lxml")
+        # Декодируем сами: charset может быть только в <meta> (windows-1251).
+        text = decode_html(response.content, response.headers.get("content-type", ""))
+        soup = BeautifulSoup(text, "lxml")
         title = soup.title.string.strip() if soup.title and soup.title.string else ""
         return FetchedPage(
             url=url,
@@ -128,7 +177,7 @@ def fetch_page(
             status=response.status_code,
             headers=dict(response.headers),
             content_type=content_type,
-            html=response.text,
+            html=text,
             soup=soup,
             title=title[:300],
         )

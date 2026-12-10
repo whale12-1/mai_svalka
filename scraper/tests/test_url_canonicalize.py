@@ -53,3 +53,17 @@ def test_same_site_limits():
     assert not same_site("https://example.com/", allowed)
     assert same_site("http://127.0.0.1:8123/", ["127.0.0.1"], allow_local=True)
     assert not same_site("http://127.0.0.1:8123/", ["mai.ru"])
+
+
+def test_keep_trailing_slash_option():
+    """institutes.mai.ru отдаёт разный контент для `/staff-304` и `/staff-304/`."""
+    url = "https://institutes.mai.ru/control/staff-304/"
+
+    assert canonicalize_url(url) == "https://institutes.mai.ru/control/staff-304"
+    assert canonicalize_url(url, keep_trailing_slash=True) == url
+    # без слэша в исходнике опция ничего не добавляет
+    assert (
+        canonicalize_url("https://institutes.mai.ru/control/staff-304", keep_trailing_slash=True)
+        == "https://institutes.mai.ru/control/staff-304"
+    )
+    assert canonicalize_url("https://institutes.mai.ru/", keep_trailing_slash=True) == "https://institutes.mai.ru/"
