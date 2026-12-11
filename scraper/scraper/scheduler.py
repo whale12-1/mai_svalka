@@ -1,12 +1,13 @@
 """Фоновый планировщик: обход по интервалам, ручной запуск, профилирование досье."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
 
-from . import repository
+from . import locks, repository
 from .ai.client import GigaChatJSON, llm_health
 from .ai.profiler import build_profile
 from .crawler import run_source
@@ -25,6 +26,7 @@ _state: dict[str, Any] = {
     "profiles": 0,
     "sources_active": 0,
     "queue_pending": 0,
+    "overnight_pid": None,
 }
 _lock = threading.Lock()
 
@@ -32,6 +34,7 @@ _lock = threading.Lock()
 def health_state() -> dict[str, Any]:
     with _lock:
         state = dict(_state)
+    state["overnight_pid"] = locks.overnight_pid()
     # Статус LLM: только имена провайдеров и булевы (без ключей).
     try:
         state["llm"] = llm_health(get_settings())
@@ -40,32 +43,79 @@ def health_state() -> dict[str, Any]:
     return state
 
 
-def profile_pending(settings: Settings) -> int:
-    """Обновляет досье преподавателей, у которых появились новые отзывы."""
+def canonical_subject_names() -> list[str]:
+    """Канонические названия предметов из справочника (для промпта профилировщика).
+
+    Без них модель не знает формулировок, которые понимает каскадный фильтр
+    (`teachers.subjects_json @> jsonb_build_array(canonical_name)`).
+    """
+    try:
+        return [
+            str(item.get("canonical_name") or "").strip()
+            for item in repository.list_subjects()
+            if str(item.get("canonical_name") or "").strip()
+        ]
+    except Exception:  # noqa: BLE001 — без справочника профиль всё равно строится
+        logger.exception("Не удалось прочитать справочник предметов")
+        return []
+
+
+def profile_pending(
+    settings: Settings,
+    *,
+    force: bool = False,
+    only_missing_subjects: bool = False,
+    min_reviews: int | None = None,
+) -> int:
+    """Обновляет досье преподавателей, у которых появились новые отзывы.
+
+    `force=True` пересчитывает досье даже при неизменном `reviews_hash` (нужно после
+    изменения промпта: например, добавления `subjects`). `only_missing_subjects=True` —
+    только досье с пустым `subjects_json`: заполняем предметы, не тратя токены зря.
+    """
     ai = GigaChatJSON(settings)
-    teacher_ids = repository.teachers_needing_profile(
-        settings.min_reviews_for_profile, limit=settings.profile_batch
+    threshold = (
+        settings.min_reviews_for_profile if min_reviews is None else int(min_reviews)
     )
+    teacher_ids = repository.teachers_needing_profile(
+        threshold,
+        limit=settings.profile_batch,
+        force=force,
+        only_missing_subjects=only_missing_subjects,
+    )
+    if not teacher_ids:
+        return 0
+
+    subjects = canonical_subject_names()
     done = 0
     for teacher_id in teacher_ids:
-        teacher = repository.get_teacher(teacher_id)
-        if not teacher:
-            continue
-        reviews = repository.teacher_reviews_text(teacher_id, limit=25)
-        profile = build_profile(
-            ai,
-            full_name=teacher["full_name"],
-            department_code=teacher.get("department_code"),
-            academic_degree=teacher.get("academic_degree"),
-            bio=teacher.get("bio_raw"),
-            reviews=reviews,
-        )
-        if not profile:
-            logger.info("Досье %s пропущено: мало данных", teacher["full_name"])
-            continue
-        repository.save_profile(teacher_id, profile, teacher.get("reviews_hash") or "")
-        done += 1
-        logger.info("Досье обновлено: %s (%s)", teacher["full_name"], profile["teaching_style"])
+        try:
+            teacher = repository.get_teacher(teacher_id)
+            if not teacher:
+                continue
+            reviews = repository.teacher_reviews_text(teacher_id, limit=25)
+            profile = build_profile(
+                ai,
+                full_name=teacher["full_name"],
+                department_code=teacher.get("department_code"),
+                academic_degree=teacher.get("academic_degree"),
+                bio=teacher.get("bio_raw"),
+                reviews=reviews,
+                subjects=subjects,
+            )
+            if not profile:
+                logger.info("Досье %s пропущено: мало данных", teacher["full_name"])
+                continue
+            repository.save_profile(teacher_id, profile, teacher.get("reviews_hash") or "")
+            done += 1
+            logger.info(
+                "Досье обновлено: %s (%s; предметы: %s)",
+                teacher["full_name"],
+                profile["teaching_style"],
+                ", ".join(profile.get("subjects") or []) or "—",
+            )
+        except Exception:  # noqa: BLE001 — один преподаватель не должен ломать батч
+            logger.exception("Досье преподавателя %s не обновлено", teacher_id)
     return done
 
 
@@ -82,6 +132,7 @@ def profile_teacher(settings: Settings, teacher_id: int) -> dict[str, Any] | Non
         academic_degree=teacher.get("academic_degree"),
         bio=teacher.get("bio_raw"),
         reviews=reviews,
+        subjects=canonical_subject_names(),
     )
     if not profile:
         return None
@@ -90,7 +141,16 @@ def profile_teacher(settings: Settings, teacher_id: int) -> dict[str, Any] | Non
 
 
 def tick(settings: Settings) -> None:
-    due = repository.due_sources(limit=3)
+    active_pid = locks.overnight_pid()
+    if active_pid is not None and active_pid != os.getpid():
+        # Ночной прогон уже работает: не дублируем обход и не занимаем поток GigaChat.
+        logger.info("overnight job active (pid=%s), skipping tick", active_pid)
+        with _lock:
+            _state["overnight_pid"] = active_pid
+            _state["last_tick"] = datetime.now(timezone.utc).isoformat()
+        return
+
+    due = repository.due_sources(limit=settings.max_runs_per_tick)
     for source in due:
         trigger = "manual" if source.get("run_requested_at") else "schedule"
         try:
@@ -139,8 +199,10 @@ def run_forever() -> None:
         logger.info("Health-сервер слушает :%s", settings.health_port)
 
     logger.info(
-        "Планировщик запущен: tick=%ss, llm_provider=%s, auto_approve>=%.2f, max_ingest=%s",
+        "Планировщик запущен: tick=%ss, источников за тик=%s, llm_provider=%s, "
+        "auto_approve>=%.2f, max_ingest=%s",
         settings.tick_seconds,
+        settings.max_runs_per_tick,
         settings.llm_provider,
         settings.auto_approve_confidence,
         settings.max_ingest_per_run,

@@ -55,9 +55,9 @@
 | `adapters/teacher_reviews.py` | config-driven CSS-адаптер отзывов |
 | `ai/client.py` | GigaChat JSON-клиент: retry, таймаут, ремонт JSON, stub |
 | `ai/prompts.py` | промпты и стаб-ответы |
-| `ai/schemas.py` | Pydantic-валидация ответов LLM; маппинг типов в `materials.type` (`дз→homework`, `курсовая→coursework`); нормализация `nicknames`/`aliases` |
+| `ai/schemas.py` | Pydantic-валидация ответов LLM; маппинг типов в `materials.type` (`дз→homework`, `курсовая→coursework`); нормализация `nicknames`/`aliases`; **Фаза 5**: `normalize_subjects()` + `canonicalize_subjects()` (difflib 0.8 к справочнику `subjects`) |
 | `ai/classifier.py` | классификация материалов + матчинг предметов |
-| `ai/profiler.py` | досье преподавателя + извлечение прозвищ |
+| `ai/profiler.py` | досье преподавателя + извлечение прозвищ и **дисциплин** (`subjects` → `teachers.subjects_json`) |
 
 | `teachers/normalize.py` | ФИО → фамилия/инициалы |
 | `teachers/resolver.py` | Entity Resolution (склейка дублей) |
@@ -67,6 +67,9 @@
 | `pipeline/reviews.py` | отзывы + преподаватели |
 | `pipeline/staged.py` | **Фаза 3**: до-ингест одобренных Telegram-элементов из `/staging` на каждом тике |
 | `http/health.py` | stdlib health-сервер |
+| `locks.py` | **Фаза 5**: lock-файл `/tmp/overnight.lock` с PID — планировщик пропускает тики во время ночного прогона |
+| `storage.py` | **Фаза 5**: подписанный DELETE объекта MinIO на stdlib (AWS SigV4), без зависимости `minio` |
+| `overnight.py` | **Фаза 5**: ночной оркестратор `python -m scraper overnight` (институты → отзывы → материалы → досье, устойчив к ошибкам) |
 
 ### scraper: Telegram-сборщик (`scraper/scraper/tg`) — Фаза 3
 | Модуль | Ответственность |

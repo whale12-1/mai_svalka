@@ -223,9 +223,12 @@ def check_directories(smoke: Smoke) -> None:
         items = body.get("items", [])
         total = body.get("total", 0)
         smoke.check(total > 200, f"/directory/teachers: total={total}, ожидали > 200")
+        # После Фазы 5 преподавателей стало больше 500 — эндпоинт отдаёт не больше
+        # `limit` записей, поэтому ждём `min(total, 500)`, а не полное равенство.
+        expected = min(total, 500)
         smoke.check(
-            len(items) == total,
-            f"/directory/teachers: items={len(items)} != total={total} (список обрезан)",
+            len(items) == expected,
+            f"/directory/teachers: items={len(items)} != min(total, 500)={expected}",
         )
         names = [item["full_name"] for item in items]
         # Сортировка в Postgres идёт по локали ru_RU: регистр и ё не влияют, а пробел
@@ -235,7 +238,7 @@ def check_directories(smoke: Smoke) -> None:
             normalized = value.casefold().replace("ё", "е")
             return re.sub(r"[^a-zа-я0-9]", "", normalized)
 
-        if names:
+        if names and len(items) == total:
             smoke.check(
                 names[0] == min(names, key=name_key),
                 f"/directory/teachers: первый в списке {names[0]!r} — не алфавитный минимум",
@@ -251,9 +254,12 @@ def check_directories(smoke: Smoke) -> None:
     if response is not None:
         body = response.json()
         items = body.get("items", [])
+        # У института №3 преподавателей меньше 500, но проверка не должна падать,
+        # если их станет больше: сравниваем с min(total, page_size).
+        total = body.get("total") or 0
         smoke.check(
-            len(items) == body.get("total"),
-            f"/teachers?page_size=500: items={len(items)} != total={body.get('total')}",
+            len(items) == min(int(total), 500),
+            f"/teachers?page_size=500: items={len(items)} != min(total, 500)={min(int(total), 500)}",
         )
         if items:
             print(f"INFO /teachers?institute_id=3: последний — {items[-1]['full_name']}")

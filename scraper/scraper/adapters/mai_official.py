@@ -23,7 +23,7 @@ SCIENCE_DEGREE_RE = re.compile(
     re.IGNORECASE,
 )
 ACADEMIC_TITLE_RE = re.compile(r"(доцент|профессор)", re.IGNORECASE)
-DEPARTMENT_RE = re.compile(r"кафедра\s*№?\s*([0-9]{2,3}[А-Яа-я]?|И-\d{1,2})", re.IGNORECASE)
+DEPARTMENT_RE = re.compile(r"кафедра\s*№?\s*([0-9]{2,4}[А-Яа-я]?|И-\d{1,2})", re.IGNORECASE)
 SUBJECT_HINT_RE = re.compile(r"(дисциплин|преподаёт|преподает|читает|курс[ыа]?)", re.IGNORECASE)
 
 MAX_TEACHERS_PER_PAGE = 60

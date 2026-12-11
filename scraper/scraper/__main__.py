@@ -108,8 +108,15 @@ def cmd_reprofile(args: argparse.Namespace) -> int:
     settings = dataclasses.replace(
         base, profile_batch=int(args.limit or 2), min_reviews_for_profile=min_reviews
     )
-    print(f"Профилирую преподавателей с отзывами >= {min_reviews} (лимит {settings.profile_batch})")
-    done = profile_pending(settings)
+    force = bool(getattr(args, "force", False))
+    only_missing = bool(getattr(args, "only_missing_subjects", False))
+    print(
+        f"Профилирую преподавателей с отзывами >= {min_reviews} (лимит {settings.profile_batch}"
+        f"{', force' if force else ''}{', только без предметов' if only_missing else ''})"
+    )
+    done = profile_pending(
+        settings, force=force, only_missing_subjects=only_missing, min_reviews=min_reviews
+    )
     print(f"Досье обновлено: {done}")
     return 0
 
@@ -119,6 +126,57 @@ def _serve_fixtures(directory: Path, port: int) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def _cleanup_demo_material(demo_sha: str) -> int:
+    """Удаляет тестовый материал selftest из БД и из MinIO (идемпотентно).
+
+    `document_chunks`/`material_files` уходят каскадом (`ON DELETE CASCADE`), объект
+    в bucket `materials` — через подписанный DELETE (`scraper.storage`). Элемент очереди
+    помечается `rejected`, чтобы карточка модерации не висела в боте.
+    """
+    from . import storage
+
+    removed = 0
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT mf.material_id, mf.storage_key FROM material_files mf "
+                "WHERE mf.file_hash = :h"
+            ),
+            {"h": demo_sha},
+        ).all()
+        entries = [(int(row[0]), str(row[1])) for row in rows]
+        material_ids = sorted({material_id for material_id, _key in entries})
+        if material_ids:
+            # Очередь модерации помечаем ДО удаления материала: FK обнуляет
+            # `scraped_items_queue.material_id` (ON DELETE SET NULL) и строка иначе
+            # осталась бы `approved` без привязки.
+            queue_ids = [
+                int(row[0])
+                for row in db.execute(
+                    text("SELECT id FROM scraped_items_queue WHERE material_id = ANY(:ids)"),
+                    {"ids": material_ids},
+                ).all()
+            ]
+            if queue_ids:
+                db.execute(
+                    text(
+                        "UPDATE scraped_items_queue SET moderation_status = 'rejected', "
+                        "moderation_note = 'selftest cleanup', updated_at = now() "
+                        "WHERE id = ANY(:qids)"
+                    ),
+                    {"qids": queue_ids},
+                )
+            db.execute(
+                text("DELETE FROM materials WHERE id = ANY(:ids)"),
+                {"ids": material_ids},
+            )
+            removed = len(material_ids)
+
+    for _material_id, key in entries:
+        storage.delete_object(key)
+    return removed
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:
@@ -247,7 +305,27 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         and reviews_count >= 3
     )
     print("РЕЗУЛЬТАТ:", "OK" if ok else "FAIL")
+    try:
+        cleaned = _cleanup_demo_material(demo_sha)
+        print(f"демо-материал удалён из библиотеки и MinIO: {cleaned}")
+    except Exception as exc:  # noqa: BLE001 — уборка не должна влиять на вердикт
+        print(f"WARN: демо-материал не подчищен: {type(exc).__name__}: {exc}")
     return 0 if ok else 2
+
+
+def cmd_overnight(args: argparse.Namespace) -> int:
+    """Ночной автономный прогон: институты → отзывы → материалы → досье."""
+    from .overnight import run_overnight
+
+    settings = get_settings()
+    return run_overnight(
+        settings,
+        max_pages=int(getattr(args, "max_pages", 0) or 0),
+        profile_batch=int(getattr(args, "profile_batch", 25) or 25),
+        min_reviews=int(getattr(args, "min_reviews", 1) or 0),
+        skip_crawl=bool(getattr(args, "skip_crawl", False)),
+        skip_profile=bool(getattr(args, "skip_profile", False)),
+    )
 
 
 def cmd_scheduler(_args: argparse.Namespace) -> int:
@@ -358,7 +436,40 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="минимум отзывов для досье (по умолчанию SCRAPER_MIN_REVIEWS)",
     )
+    p_re.add_argument(
+        "--force",
+        action="store_true",
+        help="пересчитать даже свежие досье (игнорировать reviews_hash)",
+    )
+    p_re.add_argument(
+        "--only-missing-subjects",
+        action="store_true",
+        help="только досье с пустым subjects_json (заполнить предметы)",
+    )
     p_re.set_defaults(func=cmd_reprofile)
+
+    p_night = sub.add_parser(
+        "overnight", help="ночной автономный прогон: институты → отзывы → материалы → досье"
+    )
+    p_night.add_argument(
+        "--max-pages",
+        type=int,
+        default=0,
+        help="переопределить max_pages всех источников (0 — как в seed)",
+    )
+    p_night.add_argument(
+        "--profile-batch", type=int, default=25, help="размер батча досье (по умолчанию 25)"
+    )
+    p_night.add_argument(
+        "--min-reviews", type=int, default=1, help="минимум отзывов для досье (по умолчанию 1)"
+    )
+    p_night.add_argument(
+        "--skip-crawl", action="store_true", help="только профилирование (без обхода сайтов)"
+    )
+    p_night.add_argument(
+        "--skip-profile", action="store_true", help="только обход сайтов (без досье)"
+    )
+    p_night.set_defaults(func=cmd_overnight)
 
     p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")
     p_self.add_argument("--port", type=int, default=8123)

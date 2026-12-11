@@ -328,9 +328,11 @@ async def get_teacher_card(
     ).mappings().all()
     tabs = await _teacher_tabs(db, teacher_id, subject_id)
 
-    # Предметы для чипсов: кафедра преподавателя + дисциплины его материалов.
-    # В `teacher_reviews` колонки `subject` нет — из отзывов предмет не достаётся.
-    subjects: list[str] = []
+    # Предметы для чипсов: subjects_json (ИИ-досье) + кафедра преподавателя +
+    # дисциплины его материалов. В `teacher_reviews` колонки `subject` нет.
+    subjects: list[str] = [
+        str(name).strip() for name in (teacher.subjects_json or []) if str(name).strip()
+    ]
     if teacher.department_id is not None:
         subjects.extend(
             (

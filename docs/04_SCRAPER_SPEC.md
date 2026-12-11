@@ -352,3 +352,75 @@ docker compose exec scraper python -m scraper seed --file seed/telegram_sources.
 | файла нет в карточке | `payload_json->>'staging_path'`, том `tg_staging`, `TG_STAGING_MAX_MB` |
 | материал не появился в библиотеке после «Одобрить» | `docker compose logs scraper` (`ingest_approved_staged`), `moderation_status`/`moderation_note` |
 | RAM | `docker stats`: `tg_collector` ~51 МБ в wait-mode, лимит 384 МБ |
+
+## 10. Фаза 5: дисциплины в досье, все 12 институтов и ночной прогон
+
+### 10.1 Дисциплины преподавателя (`subjects`)
+
+| Ключ/поле | Смысл |
+|---|---|
+| `PROFILER_SCHEMA.subjects` | `["дисциплина"]` — до 6 названий, только из биографии/отзывов |
+| `build_profiler_user(..., subjects=[…])` | печатает «СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ» из справочника `subjects` (24 названия) |
+| `normalize_subjects()` | trim, 2..80 симв., dedupe без учёта регистра, стоп-слова («разное», «другое», «предмет»), ≤6 |
+| `canonicalize_subjects(names, canonical)` | `difflib.get_close_matches(cutoff=0.8)` → каноническое название; **если дисциплины нет в справочнике — сохраняется как есть** («Конструкция РДТТ», «Основы САПР») |
+| `repository.save_profile()` | мёржит `subjects_json` через `jsonb_agg(DISTINCT)` (ручные правки не затираются) |
+| `GET /tree/teachers/{id}/card` | `subjects` = `subjects_json` + предметы кафедры + `materials.discipline` (dedupe, ≤8) |
+
+Каскад «Предмет → Преподаватель» использует `subjects_json @>` (точное совпадение названия),
+поэтому каноникализация обязательна; иначе `GET /teachers?subject_id=` (ILIKE) нашёл бы
+преподавателя, а дерево — нет.
+
+### 10.2 Пересчёт досье
+
+```bash
+# только те досье, где subjects_json пуст (после смены промпта)
+docker compose exec scraper python -m scraper reprofile --only-missing-subjects --min-reviews 1 --limit 25
+# все досье с отзывами, игнорируя свежесть reviews_hash
+docker compose exec scraper python -m scraper reprofile --force --min-reviews 1 --limit 25
+# один преподаватель
+docker compose exec scraper python -m scraper profile --teacher 219
+```
+
+`teachers_needing_profile(min_reviews, limit, force=False, only_missing_subjects=False)` —
+без `--force` досье с неизменным `reviews_hash` НЕ пересчитываются (экономия токенов).
+
+### 10.3 Ночной автономный прогон
+
+```bash
+docker compose exec -d scraper sh -c "python -u -m scraper overnight > /tmp/overnight.log 2>&1"
+docker compose exec scraper tail -f /tmp/overnight.log
+```
+
+| Фаза | Что делает |
+|---|---|
+| 1 | все активные источники с `adapter_name: mai_official` (институты №1–12) |
+| 2 | все `teacher_reviews` (mai-sten 400 страниц, алфавитный список 400, studzona 200) |
+| 3 | материалы/статьи (`universal`), бюджет ингеста 15 файлов за прогон источника |
+| 4 | досье: сначала `--only-missing-subjects`, затем все с `min_reviews=1`, батчами по 25 |
+
+Защита от гонки: `/tmp/overnight.lock` (PID). Пока файл жив, `scheduler.tick()` пишет
+`overnight job active, skipping tick` — один поток к GigaChat и никакого двойного обхода.
+
+### 10.4 Реестр источников после Фазы 5
+
+| id | Источник | `max_pages` |
+|---|---|---|
+| 110 | И1 `avia` — staff-101/102/104/105/106 | 12 |
+| 111 | И2 `engines` — staff-201…208 | 16 |
+| 112 | И4 `radioelectronics` — staff-402…410 | 14 |
+| 113 | И6 `space` — staff-601…614 | 16 |
+| 114 | И7 `robotics` — staff-701…704, 705b, 707b | 14 |
+| 115 | И9 `engineering` — staff-902…914 | 14 |
+| 116 | И10 `foreign` — staff-i11…i15 | 14 |
+| 117 | И8 `computing` — staff-8 (институтский список) | 4 |
+| 118 | И11 `materials` — staff-11 (институтский список) | 4 |
+| 119 | И12 `production` — staff2/4/6/7/8/9 | 12 |
+| 34 | И3 `control` — staff-301…317 | 30 |
+| 32 / 54 | mai-sten отзывы / алфавитный список | 400 / 400 |
+| 36 | Studzona отзывы | 200 |
+| 60 | `mai.ru/publications` (PDF `upload/iblock`) | 60 |
+
+Особенности: `institutes.mai.ru` отдаёт **HTTP 500 без User-Agent** (краулер всегда шлёт
+`SCRAPER_USER_AGENT`); `keep_trailing_slash: true` обязателен; `verify_ssl: false` —
+цепочка Минцифры; `ppc.php` — это ссылка на **расписание**, а не профиль сотрудника.
+

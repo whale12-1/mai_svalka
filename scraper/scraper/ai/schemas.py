@@ -95,6 +95,88 @@ def normalize_nicknames(value) -> list[str]:
     return result
 
 
+# --- Учебные дисциплины преподавателя ----------------------------------------
+
+SUBJECT_LIMIT = 6
+_MIN_SUBJECT_LEN = 2
+_MAX_SUBJECT_LEN = 80
+# Мусор, который модель иногда возвращает вместо дисциплины.
+SUBJECT_STOPWORDS = frozenset(
+    {
+        "разное", "другое", "прочее", "нет", "неизвестно", "не указано",
+        "предмет", "предметы", "дисциплина", "дисциплины", "см выше", "различные",
+    }
+)
+
+
+def normalize_subjects(value) -> list[str]:
+    """Нормализует дисциплины от LLM: trim, 2..80 символов, dedupe, максимум 6.
+
+    Реальные дисциплины МАИ, которых нет в коротком справочнике, **сохраняются**
+    («Конструкция РДТТ», «Основы САПР»): близкие к каноническим названия приводит
+    к справочнику отдельная функция `canonicalize_subjects`.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = re.split(r"[,;\n]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(item) for item in value]
+    else:
+        raw = [str(value)]
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text_value = str(item).replace("\u00a0", " ")
+        text_value = re.sub(r"\s+", " ", text_value).strip(" \t\"'«».,;:-–—")
+        if not (_MIN_SUBJECT_LEN <= len(text_value) <= _MAX_SUBJECT_LEN):
+            continue
+        if text_value.casefold() in SUBJECT_STOPWORDS:
+            continue
+        if text_value.isdigit():
+            continue
+        key = text_value.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text_value)
+        if len(result) >= SUBJECT_LIMIT:
+            break
+    return result
+
+
+def canonicalize_subjects(names, canonical: list[str] | None) -> list[str]:
+    """Приводит близкие названия к каноническим (`cutoff=0.8`), остальные сохраняет.
+
+    Нужно каскадному фильтру: `/tree/subjects/{id}/teachers` матчит
+    `teachers.subjects_json @> jsonb_build_array(canonical_name)` — точное совпадение
+    строки, поэтому «Физика (механика)» должно стать «Физика».
+    """
+    canon = [str(item).strip() for item in (canonical or []) if str(item).strip()]
+    lookup = {item.casefold(): item for item in canon}
+    canon_keys = list(lookup)
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for name in normalize_subjects(names):
+        key = name.casefold()
+        target = lookup.get(key)
+        if target is None and canon_keys:
+            matches = difflib.get_close_matches(key, canon_keys, n=1, cutoff=0.8)
+            if matches:
+                target = lookup.get(matches[0])
+        resolved = target or name
+        resolved_key = resolved.casefold()
+        if resolved_key in seen:
+            continue
+        seen.add(resolved_key)
+        result.append(resolved)
+        if len(result) >= SUBJECT_LIMIT:
+            break
+    return result
+
+
 class MaterialClassification(BaseModel):
     """Ответ ИИ-классификатора учебных материалов."""
 
@@ -188,6 +270,8 @@ class TeacherProfileLLM(BaseModel):
     ai_assistant_instructions: list[str] = Field(default_factory=list, max_length=6)
     # Студенческие прозвища («чеча») — только те, что явно встречаются в отзывах.
     nicknames: list[str] = Field(default_factory=list, max_length=NICKNAME_LIMIT)
+    # Дисциплины преподавателя: канонические названия или аккуратные реальные.
+    subjects: list[str] = Field(default_factory=list, max_length=SUBJECT_LIMIT)
     confidence: float = Field(default=0.5, ge=0, le=1)
 
     @model_validator(mode="before")
@@ -197,7 +281,8 @@ class TeacherProfileLLM(BaseModel):
             data,
             [
                 "teaching_style", "strictness_score", "requirements_summary",
-                "exam_tips", "ai_assistant_instructions", "nicknames", "confidence",
+                "exam_tips", "ai_assistant_instructions", "nicknames", "subjects",
+                "confidence",
             ],
         )
 
@@ -205,6 +290,11 @@ class TeacherProfileLLM(BaseModel):
     @classmethod
     def _normalize_nicknames(cls, value):
         return normalize_nicknames(value)
+
+    @field_validator("subjects", mode="before")
+    @classmethod
+    def _normalize_subjects_field(cls, value):
+        return normalize_subjects(value)
 
     @field_validator("teaching_style", mode="before")
     @classmethod

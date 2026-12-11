@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,6 +14,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .db import session
+from .logging_setup import get_logger
 from .models import (
     crawl_runs,
     crawled_pages,
@@ -24,6 +26,8 @@ from .models import (
     telegram_messages,
     web_sources,
 )
+
+logger = get_logger("repository")
 
 
 def _now() -> datetime:
@@ -313,6 +317,56 @@ def department_ids_by_code() -> dict[str, int]:
     return {row[0]: row[1] for row in rows}
 
 
+def ensure_department(code: str | None) -> int | None:
+    """Возвращает id кафедры по коду, создавая запись при необходимости.
+
+    Нужно для институтов №11/№12: их кафедр в справочнике `departments` нет, из-за
+    чего преподаватели со страниц `institutes.mai.ru` попадали бы в «без кафедры».
+    Номер института выводится из кода по нумерации МАИ: `101` → 1, `1101` → 11.
+    Коды «непонятного» вида (`И-11`, мусор из вёрстки) не создаются.
+    """
+    value = (code or "").strip().upper()
+    if not re.fullmatch(r"\d{3,4}", value):
+        return None
+    institute_number = int(value[:1]) if len(value) == 3 else int(value[:2])
+    if not 1 <= institute_number <= 12:
+        return None
+
+    with session() as db:
+        row = db.execute(
+            text("SELECT id FROM departments WHERE code = :code"), {"code": value}
+        ).first()
+        if row:
+            return int(row[0])
+        institute = db.execute(
+            text("SELECT id FROM institutes WHERE number = :num"), {"num": institute_number}
+        ).first()
+        if not institute:
+            return None
+        inserted = db.execute(
+            text(
+                """
+                INSERT INTO departments (code, name, institute_id, created_at)
+                VALUES (:code, :name, :inst, now())
+                ON CONFLICT (code) DO NOTHING
+                RETURNING id
+                """
+            ),
+            {
+                "code": value,
+                "name": f"Кафедра {value}",
+                "inst": int(institute[0]),
+            },
+        ).first()
+        if inserted:
+            logger.info("Создана кафедра %s (институт №%s)", value, institute_number)
+            return int(inserted[0])
+        row = db.execute(
+            text("SELECT id FROM departments WHERE code = :code"), {"code": value}
+        ).first()
+    return int(row[0]) if row else None
+
+
 def institute_ids_by_number() -> dict[int, int]:
     """number (1..12) → id, для явной привязки материалов к институту."""
     with session() as db:
@@ -463,10 +517,28 @@ def teacher_reviews_text(teacher_id: int, limit: int = 25) -> list[dict[str, Any
     return [dict(row) for row in rows]
 
 
-def teachers_needing_profile(min_reviews: int, limit: int = 2) -> list[int]:
-    """Преподаватели, у которых отзывов достаточно, а хэш досье устарел (один SQL)."""
+def teachers_needing_profile(
+    min_reviews: int,
+    limit: int = 2,
+    *,
+    force: bool = False,
+    only_missing_subjects: bool = False,
+) -> list[int]:
+    """Преподаватели, у которых отзывов достаточно, а хэш досье устарел (один SQL).
+
+    `force=True` — игнорировать свежесть (`reviews_hash`), нужен для пересчёта досье
+    после изменения промпта (например, добавления `subjects`).
+    `only_missing_subjects=True` — только те, у кого `subjects_json` пуст: так
+    заполняются предметы в уже готовых досье, не тратя токены на остальные.
+    """
+    stale = "" if force else "AND (t.profile_updated_at IS NULL OR t.reviews_hash IS DISTINCT FROM r.calc)"
+    missing_subjects = (
+        "AND (t.subjects_json IS NULL OR t.subjects_json = '[]'::jsonb)"
+        if only_missing_subjects
+        else ""
+    )
     stmt = text(
-        """
+        f"""
         SELECT t.id
         FROM teachers t
         LEFT JOIN (
@@ -477,8 +549,9 @@ def teachers_needing_profile(min_reviews: int, limit: int = 2) -> list[int]:
             GROUP BY teacher_id
         ) r ON r.teacher_id = t.id
         WHERE COALESCE(r.cnt, 0) >= :min_reviews
-          AND (t.profile_updated_at IS NULL OR t.reviews_hash IS DISTINCT FROM r.calc)
-        ORDER BY COALESCE(r.cnt, 0) DESC
+          {stale}
+          {missing_subjects}
+        ORDER BY COALESCE(r.cnt, 0) DESC, t.id
         LIMIT :lim
         """
     )
@@ -488,9 +561,10 @@ def teachers_needing_profile(min_reviews: int, limit: int = 2) -> list[int]:
 
 
 def save_profile(teacher_id: int, fields: dict[str, Any], reviews_hash: str) -> None:
-    """Сохраняет досье; прозвища мёржатся с `aliases` (ручные правки не затираются)."""
+    """Сохраняет досье; прозвища и предметы мёржатся (ручные правки не затираются)."""
     values = dict(fields)
     nicknames = values.pop("nicknames", None)
+    subjects = values.pop("subjects", None)
     values.update(reviews_hash=reviews_hash, profile_updated_at=_now(), updated_at=_now())
     with session() as db:
         db.execute(teachers.update().where(teachers.c.id == teacher_id).values(**values))
@@ -511,6 +585,25 @@ def save_profile(teacher_id: int, fields: dict[str, Any], reviews_hash: str) -> 
                     """
                 ),
                 {"tid": teacher_id, "new_aliases": json.dumps(list(nicknames), ensure_ascii=False)},
+            )
+        if subjects:
+            # union с существующими дисциплинами (cap 50, как в resolver).
+            db.execute(
+                text(
+                    """
+                    UPDATE teachers
+                    SET subjects_json = (
+                            SELECT COALESCE(jsonb_agg(DISTINCT value), '[]'::jsonb)
+                            FROM jsonb_array_elements_text(
+                                COALESCE(subjects_json, '[]'::jsonb)
+                                || CAST(:new_subjects AS jsonb)
+                            ) AS value
+                        ),
+                        updated_at = now()
+                    WHERE id = :tid
+                    """
+                ),
+                {"tid": teacher_id, "new_subjects": json.dumps(list(subjects), ensure_ascii=False)},
             )
 
 
@@ -679,6 +772,91 @@ def health_counters() -> dict[str, int]:
     with session() as db:
         row = db.execute(stmt).mappings().one()
     return dict(row)
+
+
+def global_counters() -> dict[str, int]:
+    """Сводка по всей базе (для ночного прогона и итогового отчёта)."""
+    stmt = text(
+        """
+        SELECT
+            (SELECT count(*) FROM teachers) AS teachers,
+            (SELECT count(*) FROM teachers WHERE reviews_count > 0) AS teachers_with_reviews,
+            (SELECT count(*) FROM teachers WHERE profile_updated_at IS NOT NULL)
+                AS teachers_with_profile,
+            (SELECT count(*) FROM teachers
+                WHERE subjects_json IS NOT NULL AND subjects_json <> '[]'::jsonb)
+                AS teachers_with_subjects,
+            (SELECT count(*) FROM teacher_reviews) AS reviews,
+            (SELECT count(*) FROM materials) AS materials,
+            (SELECT count(*) FROM materials WHERE status = 'ready') AS materials_ready,
+            (SELECT count(*) FROM knowledge_articles) AS articles
+        """
+    )
+    with session() as db:
+        row = db.execute(stmt).mappings().one()
+    return {key: int(value or 0) for key, value in dict(row).items()}
+
+
+def coverage_by_institute() -> list[dict[str, Any]]:
+    """Покрытие по институтам №1–12: кафедры/преподаватели/отзывы/досье/материалы."""
+    stmt = text(
+        """
+        SELECT i.number AS number,
+               i.name AS name,
+               (SELECT count(*) FROM departments d WHERE d.institute_id = i.id)
+                   AS departments,
+               (SELECT count(*) FROM teachers t JOIN departments d ON d.id = t.department_id
+                    WHERE d.institute_id = i.id) AS teachers,
+               (SELECT count(*) FROM teachers t JOIN departments d ON d.id = t.department_id
+                    WHERE d.institute_id = i.id AND t.reviews_count > 0) AS with_reviews,
+               (SELECT count(*) FROM teachers t JOIN departments d ON d.id = t.department_id
+                    WHERE d.institute_id = i.id AND t.profile_updated_at IS NOT NULL)
+                   AS with_profile,
+               (SELECT COALESCE(sum(t.reviews_count), 0)
+                    FROM teachers t JOIN departments d ON d.id = t.department_id
+                    WHERE d.institute_id = i.id) AS reviews,
+               (SELECT count(*) FROM materials m WHERE m.institute_id = i.id) AS materials
+        FROM institutes i
+        ORDER BY i.number
+        """
+    )
+    with session() as db:
+        rows = db.execute(stmt).mappings().all()
+    return [{key: value for key, value in dict(row).items()} for row in rows]
+
+
+def count_teachers_needing_profile(
+    min_reviews: int,
+    *,
+    force: bool = False,
+    only_missing_subjects: bool = False,
+) -> int:
+    """Сколько досье предстоит пересчитать (тот же фильтр, что в `teachers_needing_profile`)."""
+    stale = "" if force else "AND (t.profile_updated_at IS NULL OR t.reviews_hash IS DISTINCT FROM r.calc)"
+    missing_subjects = (
+        "AND (t.subjects_json IS NULL OR t.subjects_json = '[]'::jsonb)"
+        if only_missing_subjects
+        else ""
+    )
+    stmt = text(
+        f"""
+        SELECT count(*)
+        FROM teachers t
+        LEFT JOIN (
+            SELECT teacher_id,
+                   count(*) AS cnt,
+                   md5(string_agg(review_hash, '|' ORDER BY review_hash)) AS calc
+            FROM teacher_reviews
+            GROUP BY teacher_id
+        ) r ON r.teacher_id = t.id
+        WHERE COALESCE(r.cnt, 0) >= :min_reviews
+          {stale}
+          {missing_subjects}
+        """
+    )
+    with session() as db:
+        return int(db.execute(stmt, {"min_reviews": min_reviews}).scalar_one() or 0)
+
 
 
 

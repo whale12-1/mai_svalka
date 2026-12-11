@@ -50,7 +50,9 @@ sources:
     source_type: teacher_reviews
     adapter_name: teacher_reviews
     crawl_interval_hours: 168
-    max_pages: 25
+    # Фаза 5: 25 страниц обрывали сбор на первых кафедрах. 400 покрывает все
+    # 12 институтов + языковые/военные разделы (реальный масштаб ~1500 карточек).
+    max_pages: 400
     allowed_domains: ["mai-sten.online"]
     is_active: true
     config_json:
@@ -92,7 +94,8 @@ sources:
     source_type: teacher_reviews
     adapter_name: teacher_reviews
     crawl_interval_hours: 336
-    max_pages: 25
+    # Фаза 5: алфавитный список — главный источник «всех» преподавателей МАИ.
+    max_pages: 400
     allowed_domains: ["mai-sten.online"]
     is_active: true
     config_json:
@@ -135,7 +138,7 @@ sources:
     source_type: department
     adapter_name: mai_official
     crawl_interval_hours: 168
-    max_pages: 12
+    max_pages: 30
     allowed_domains: ["institutes.mai.ru"]
     is_active: true
     config_json:
@@ -227,7 +230,7 @@ sources:
     source_type: edu_archive
     adapter_name: universal
     crawl_interval_hours: 336
-    max_pages: 20
+    max_pages: 60
     allowed_domains: ["mai.ru"]
     is_active: true
     config_json:
@@ -242,8 +245,245 @@ sources:
       follow_link_regex: "^https://mai\\.ru/publications/(index\\.php\\?[Ii][Dd]=\\d+|norm_docs/.*)$"
       save_articles: true
       min_article_chars: 1000
-      max_files_per_page: 8
+      max_files_per_page: 12
       verify_ssl: false
+
+  # --- 9. Фаза 5: преподаватели ВСЕХ институтов №1–12 ------------------------
+  # Вёрстка проверена живыми запросами (2026-12-11): `<article>` + `data-table` +
+  # ссылки `ppc.php` (это расписание, а не профиль сотрудника). Нужен наш
+  # User-Agent: без него institutes.mai.ru отвечает HTTP 500 вместо 404.
+  - name: "МАИ — институт №1: кафедры (avia)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 12
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/avia/staff-101/"
+        - "https://institutes.mai.ru/avia/staff-102/"
+        - "https://institutes.mai.ru/avia/staff-104/"
+        - "https://institutes.mai.ru/avia/staff-105/"
+        - "https://institutes.mai.ru/avia/staff-106/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      department_code_regex: "staff-(\\d{3})"
+
+  - name: "МАИ — институт №2: кафедры (engines)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 16
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/engines/staff-201/"
+        - "https://institutes.mai.ru/engines/staff-202/"
+        - "https://institutes.mai.ru/engines/staff-203/"
+        - "https://institutes.mai.ru/engines/staff-204/"
+        - "https://institutes.mai.ru/engines/staff-205/"
+        - "https://institutes.mai.ru/engines/staff-207/"
+        - "https://institutes.mai.ru/engines/staff-208/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      department_code_regex: "staff-(\\d{3})"
+
+  - name: "МАИ — институт №4: кафедры (radioelectronics)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 14
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/radioelectronics/staff-402/"
+        - "https://institutes.mai.ru/radioelectronics/staff-404/"
+        - "https://institutes.mai.ru/radioelectronics/staff-405/"
+        - "https://institutes.mai.ru/radioelectronics/staff-406/"
+        - "https://institutes.mai.ru/radioelectronics/staff-408/"
+        - "https://institutes.mai.ru/radioelectronics/staff-410/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      department_code_regex: "staff-(\\d{3})"
+
+  - name: "МАИ — институт №6: кафедры (space)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 16
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/space/staff-601/"
+        - "https://institutes.mai.ru/space/staff-602/"
+        - "https://institutes.mai.ru/space/staff-604/"
+        - "https://institutes.mai.ru/space/staff-608/"
+        - "https://institutes.mai.ru/space/staff-609/"
+        - "https://institutes.mai.ru/space/staff-610/"
+        - "https://institutes.mai.ru/space/staff-614/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      department_code_regex: "staff-(\\d{3})"
+
+  - name: "МАИ — институт №7: кафедры (robotics)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 14
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/robotics/staff-701/"
+        - "https://institutes.mai.ru/robotics/staff-702/"
+        - "https://institutes.mai.ru/robotics/staff-703/"
+        - "https://institutes.mai.ru/robotics/staff-704/"
+        - "https://institutes.mai.ru/robotics/staff-705b/"
+        - "https://institutes.mai.ru/robotics/staff-707b/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      # staff-705b/707b дают код 705/707 (буквенный суффикс отбрасывается).
+      department_code_regex: "staff-(\\d{3})"
+
+  - name: "МАИ — институт №9: кафедры (engineering)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 14
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/engineering/staff-902/"
+        - "https://institutes.mai.ru/engineering/staff-903/"
+        - "https://institutes.mai.ru/engineering/staff-904/"
+        - "https://institutes.mai.ru/engineering/staff-908/"
+        - "https://institutes.mai.ru/engineering/staff-914/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      department_code_regex: "staff-(\\d{3})"
+
+  - name: "МАИ — институт №10: кафедры (foreign)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 14
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/foreign/staff-i11/"
+        - "https://institutes.mai.ru/foreign/staff-i12/"
+        - "https://institutes.mai.ru/foreign/staff-i13/"
+        - "https://institutes.mai.ru/foreign/staff-i14/"
+        - "https://institutes.mai.ru/foreign/staff-i15/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      # staff-i11 → i11 → резолвер приводит к коду «И-11» из справочника.
+      department_code_regex: "staff-(i\\d{1,2})"
+
+  - name: "МАИ — институт №8: преподаватели (computing)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 4
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        # На сайте И8 опубликован ОДИН институтский список (staff-8); разбивки по
+        # кафедрам нет — код кафедры подтянут из отзывов mai-sten при склейке ФИО.
+        - "https://institutes.mai.ru/computing/staff-8/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+
+  - name: "МАИ — институт №11: преподаватели (materials)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 4
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        # Единственный опубликованный список И11 (57 человек), без разбивки по кафедрам.
+        - "https://institutes.mai.ru/materials/staff-11/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+
+  - name: "МАИ — институт №12: преподаватели (production)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 12
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        # Коды кафедр И12 на страницах `staffN` не публикуются (в URL только номер),
+        # поэтому кафедру уточняют отзывы mai-sten (там есть строка «Кафедра: 12xx»).
+        - "https://institutes.mai.ru/production/staff2/"
+        - "https://institutes.mai.ru/production/staff4/"
+        - "https://institutes.mai.ru/production/staff6/"
+        - "https://institutes.mai.ru/production/staff7/"
+        - "https://institutes.mai.ru/production/staff8/"
+        - "https://institutes.mai.ru/production/staff9/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
 
   # --- 8. Studzona: отзывы о преподавателях МАИ ------------------------------
   - name: "Studzona — отзывы о преподавателях МАИ"
@@ -251,7 +491,8 @@ sources:
     source_type: teacher_reviews
     adapter_name: teacher_reviews
     crawl_interval_hours: 168
-    max_pages: 10
+    # Фаза 5: 10 страниц давали 3 отзыва — поднимаем до полного списка университета.
+    max_pages: 200
     allowed_domains: ["studzona.com"]
     is_active: true
     config_json:

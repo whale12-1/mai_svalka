@@ -1,5 +1,96 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+Дата снимка: **2026-12-11** (ветка `feature/scraper`, коммиты не делались).
+
+## 0.-1 Фаза 5 — предметы в досье, все 12 институтов, ночной автономный сбор (2026-12-11)
+
+Миграций нет (`teachers.subjects_json` был с `3e56f369acad`). `docker compose restart backend`
++ `docker compose up -d scraper` (без `--build`); `worker` не пересоздавался, том `hf_cache`
+на месте (`mai_svalka_hf_cache`), `.env` не менялся (добавлена только строка в `.env.example`).
+
+### Что закрыто
+1. **Дисциплины преподавателя.** Профилировщик извлекает `subjects` (правило 5 промпта + поле
+   схемы), нормализует (2..80 симв., dedupe, ≤6) и каноникализирует по справочнику `subjects`
+   (difflib `cutoff=0.8`). Реальные дисциплины МАИ вне справочника **сохраняются**
+   («Конструкция РДТТ», «Основы САПР»). `save_profile()` мёржит их в `teachers.subjects_json`,
+   карточка `/tree/teachers/{id}/card` отдаёт `subjects_json` + предметы кафедры + дисциплины
+   материалов (≤8). Каскад «Предмет → Преподаватель» (`/tree/subjects/{id}/teachers`,
+   `GET /teachers?subject_id=`) теперь видит досье-предметы.
+2. **Все 12 институтов.** +10 источников `institutes.mai.ru` (вёрстка проверена живыми
+   запросами; сайт отдаёт HTTP 500 без User-Agent — краулер всегда шлёт `SCRAPER_USER_AGENT`).
+   Потолки сняты: mai-sten 25→400, алфавитный список 25→400, studzona 10→200, И3 12→30,
+   публикации 20→60 и `max_files_per_page` 8→12.
+3. **Планировщик vs ночной прогон.** `SCRAPER_MAX_RUNS_PER_TICK=2` (деф. 2) вместо жёстких 3;
+   `locks.overnight_pid()` → если жив `/tmp/overnight.lock`, `scheduler.tick()` пишет
+   `overnight job active, skipping tick` и НЕ обходит сайты и НЕ зовёт LLM
+   (`/health` → `overnight_pid`).
+4. **Ночной оркестратор** `python -m scraper overnight` (`scraper/scraper/overnight.py`):
+   фазы «институты → отзывы → материалы (бюджет ингеста 15) → досье батчами по 25»,
+   `try/except` на каждый источник и батч, ожидание `cooldown+10 c` при 429/breaker,
+   итоговая сводка по 12 институтам. Лог — `/tmp/overnight.log` (вне репозитория).
+5. **Чистка тестового мусора.** `demo-material #18` удалён из `materials` (каскад
+   `material_files`/`document_chunks`), объект удалён из bucket `materials` (подписанный
+   DELETE в `scraper/scraper/storage.py`, без зависимости `minio`), элемент очереди #24 →
+   `rejected`. `python -m scraper selftest` теперь сам подчищает созданный материал (проверено).
+
+### Покрытие по институтам (снимок на старте ночи, 2026-12-11 22:47)
+
+| № | Институт | Кафедр | Преподавателей | С отзывами | Досье | Отзывов | Материалов |
+|---|---|---|---|---|---|---|---|
+| 1 | Авиационная техника | 5 | 127 | 1 | 1 | 2 | 0 |
+| 2 | Авиац. ракетные двигатели и ЭУ | 7 | 143 | 3 | 3 | 11 | 0 |
+| 3 | Системы управления, информатика | 12 | 237 | 11 | 10 | 58 | 0 |
+| 4 | Радиоэлектроника и ИБ | 6 | 126 | 2 | 2 | 23 | 0 |
+| 5 | Инженерная экономика | 11 | 24 | 2 | 2 | 13 | 0 |
+| 6 | Аэрокосмический | 7 | 140 | 3 | 3 | 17 | 0 |
+| 7 | Робототехнические системы | 6 | 84 | 0 | 0 | 0 | 0 |
+| 8 | Компьютерные науки | 8 | 6 | 6 | 5 | 23 | 10 |
+| 9 | Общеинженерная подготовка | 5 | 87 | 0 | 0 | 0 | 0 |
+| 10 | Иностранные языки | 5 | 122 | 1 | 1 | 36 | 0 |
+| 11 | Материаловедение | 0 | 0 | 0 | 0 | 0 | 0 |
+| 12 | Аэронаукоёмкие технологии | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Всего `teachers` ≈ **1096** (+ 81 без кафедры) против 288 до Фазы 5; `teacher_reviews` = 271.
+И11/И12 ещё не обойдены (их источники созданы и ждут ночного прогона).
+
+### Известные ограничения Фазы 5
+1. **И8 и И11** публикуют ОДИН институтский список преподавателей (`computing/staff-8`,
+   `materials/staff-11`) без разбивки по кафедрам → у этих преподавателей `department_id`
+   заполняется только после склейки с отзывами mai-sten (там есть строка «Кафедра: NNN»).
+2. **И12** (`production/staffN`) не публикует коды кафедр в URL/тексте — кафедра тоже
+   уточняется отзывами. Кафедры И11/И12 при необходимости создаёт `repository.ensure_department()`
+   (код `1101` → институт №11), справочник не засоряется: принимаются только 3–4-значные коды
+   с валидным префиксом института.
+3. **`official_url`** у преподавателей с `institutes.mai.ru` — это ссылка на РАСПИСАНИЕ
+   (`/education/studies/schedule/ppc.php?guid=…`), а не карточка сотрудника: персональных
+   страниц сайт не публикует (проверено).
+4. **`files.mai.ru` закрыт robots** (`Disallow: /`) → методички кафедр по-прежнему не
+   собираются; реальные PDF берутся только с `mai.ru/upload/iblock/…` (источник 60).
+5. **GigaChat 1 поток** (`GIGACHAT_API_PERS`): досье идут строго последовательно, ~7–17 с
+   на досье; при 429 breaker ждёт `LLM_COOLDOWN_SECONDS` (300 с) — ночной прогон это переживает.
+6. **`worker` concurrency = 12** + `worker_prefetch_multiplier=1`: ночной прогон отправляет
+   до 15 файлов за прогон источника, поэтому первые минуты индексации могут идти параллельно
+   (RAM `worker` ~2.1 GiB базово, лимита в compose нет).
+
+### Команды Фазы 5
+```bash
+# ночной сбор (отвязанно, лог вне репозитория)
+docker compose exec -d scraper sh -c "python -u -m scraper overnight > /tmp/overnight.log 2>&1"
+docker compose exec scraper tail -f /tmp/overnight.log          # прогресс
+docker compose exec scraper sh -c "cat /tmp/overnight.lock"     # PID живого прогона
+
+# досье
+docker compose exec scraper python -m scraper reprofile --only-missing-subjects --min-reviews 1 --limit 25
+docker compose exec scraper python -m scraper reprofile --force --min-reviews 1 --limit 25
+docker compose exec scraper python -m scraper profile --teacher 219
+
+# источники и проверки
+docker compose exec scraper python -m scraper seed --file seed/sources.yaml
+docker compose exec scraper python -m pytest tests -q
+docker compose exec backend python -m tests.test_teacher_card_subjects
+```
+
+
 Дата снимка: **2026-12-10** (ветка `feature/scraper`, коммиты не делались).
 Применены: миграция **`b7d1f4c2a9e3`** (дерево знаний + прозвища), **Фаза 2.5** (боевой сбор знаний МАИ),
 **Фаза 2.6** — кафедра 313, реальные PDF-материалы МАИ, масштабирование mai-sten, `reprofile`,

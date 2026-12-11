@@ -77,6 +77,9 @@ class Settings:
     tick_seconds: int
     profile_batch: int
     min_reviews_for_profile: int
+    # Сколько источников обходить за один тик (защита от «залпа» после добавления
+    # источников: 10+ сайтов одновременно = бан/429).
+    max_runs_per_tick: int
 
     health_port: int
     health_enabled: bool
@@ -245,6 +248,7 @@ def get_settings() -> Settings:
         tick_seconds=_int("SCRAPER_TICK_SECONDS", 60),
         profile_batch=_int("SCRAPER_PROFILE_BATCH", 2),
         min_reviews_for_profile=_int("SCRAPER_MIN_REVIEWS", 3),
+        max_runs_per_tick=max(1, _int("SCRAPER_MAX_RUNS_PER_TICK", 2)),
         health_port=_int("SCRAPER_HEALTH_PORT", 9100),
         health_enabled=_bool("SCRAPER_HEALTH_ENABLED", True),
         log_level=_str("SCRAPER_LOG_LEVEL", "INFO").upper(),

@@ -6,7 +6,7 @@ from typing import Any
 from ..logging_setup import get_logger
 from .client import GigaChatJSON
 from .prompts import PROFILER_SYSTEM, STUB_PROFILE, build_profiler_user
-from .schemas import TeacherProfileLLM
+from .schemas import TeacherProfileLLM, canonicalize_subjects
 
 logger = get_logger("ai.profiler")
 
@@ -34,9 +34,17 @@ def build_profile(
     academic_degree: str | None,
     bio: str | None,
     reviews: list[dict[str, Any]],
+    subjects: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Возвращает поля для teachers (без reviews_hash) или None, если профиль бесполезен."""
+    """Возвращает поля для teachers (без reviews_hash) или None, если профиль бесполезен.
+
+    `subjects` — канонические названия из справочника `subjects` (24 предмета):
+    они попадают в промпт как «допустимые», а ответ модели каноникализируется
+    (difflib 0.8). Дисциплины, которых в справочнике нет, сохраняются как есть —
+    иначе реальные курсы МАИ («Конструкция РДТТ») терялись бы.
+    """
     review_texts = [str(r.get("raw_text") or "") for r in reviews if r.get("raw_text")]
+    canonical_subjects = [str(item).strip() for item in (subjects or []) if str(item).strip()]
 
     data = ai.complete_json(
         PROFILER_SYSTEM,
@@ -46,6 +54,7 @@ def build_profile(
             academic_degree=academic_degree,
             bio=bio,
             reviews=review_texts,
+            subjects=canonical_subjects,
         ),
         stub=STUB_PROFILE,
     )
@@ -93,4 +102,6 @@ def build_profile(
         "ai_assistant_instructions": formatted[:2000],
         # Прозвища мёржатся с существующими `teachers.aliases` (repository.save_profile).
         "nicknames": list(parsed.nicknames),
+        # Дисциплины мёржатся с `teachers.subjects_json` (repository.save_profile).
+        "subjects": canonicalize_subjects(parsed.subjects, canonical_subjects),
     }

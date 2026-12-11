@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 from typing import Any
 
 from .. import repository
@@ -95,7 +96,17 @@ def find_or_create_teacher(
 
     department_map = department_map or repository.department_ids_by_code()
     code = (department_code or "").upper().strip() or guess_department_code(full_name)
+    if code and re.fullmatch(r"I\d{1,2}", code):
+        # /foreign/staff-i11/ → «I11» (латиница) → код справочника «И-11».
+        code = f"И-{code[1:]}"
     department_id = department_map.get(code) if code else None
+    if code and department_id is None:
+        # Институты №11/№12: их кафедр может не быть в справочнике — создаём по коду
+        # (`1101` → институт №11), иначе преподаватель попадёт в «без кафедры».
+        created = repository.ensure_department(code)
+        if created:
+            department_id = created
+            department_map[code] = created
 
     candidates = repository.teacher_candidates(parts.surname, parts.normalized_name)
     best: dict[str, Any] | None = None

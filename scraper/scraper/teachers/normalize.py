@@ -77,7 +77,7 @@ def guess_department_code(raw: str | None) -> str | None:
     """Извлекает код кафедры из произвольной строки («кафедра 304» → '304')."""
     if not raw:
         return None
-    match = re.search(r"(?:кафедра\s*№?\s*)?([0-9]{2,3}[А-Яа-я]?|И-\d{1,2})", raw, re.IGNORECASE)
+    match = re.search(r"(?:кафедра\s*№?\s*)?([0-9]{2,4}[А-Яа-я]?|И-\d{1,2})", raw, re.IGNORECASE)
     if match:
         return match.group(1).upper()
     return None

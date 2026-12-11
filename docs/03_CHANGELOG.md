@@ -1,5 +1,49 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-11 — Фаза 5: предметы в досье, все 12 институтов МАИ, ночной автономный сбор на бесплатном GigaChat
+
+Ветка: `feature/scraper`. Миграций **нет** (`teachers.subjects_json` существует с `3e56f369acad`).
+`docker compose restart backend` + `docker compose up -d scraper` (без `--build`); том `hf_cache`
+и контейнер `worker` не пересоздавались, `.env` не изменялся (добавлена только строка в `.env.example`).
+
+### 1. Досье: дисциплины преподавателя и карточка
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/ai/prompts.py` | `PROFILER_SCHEMA` + поле `subjects`; правило 5 в `PROFILER_SYSTEM` (дисциплины только из биографии/отзывов; канонические названия — дословно, реальные вне справочника — сохранять); `build_profiler_user(..., subjects=...)` печатает «СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ»; `STUB_PROFILE["subjects"] = []` |
+| `scraper/scraper/ai/schemas.py` | `normalize_subjects()` (trim, 2..80 симв., dedupe, ≤6, стоп-слова «разное/другое/предмет»), `canonicalize_subjects(names, canonical)` (difflib `cutoff=0.8` → каноническое название, остальное сохраняется как есть), `TeacherProfileLLM.subjects` + `_repair_keys` |
+| `scraper/scraper/ai/profiler.py` | `build_profile(..., subjects=...)` → возвращает `subjects` (каноникализированные); прозвища по-прежнему мёржатся с `aliases` |
+| `scraper/scraper/repository.py` | `save_profile()` мёржит `subjects_json` (`jsonb_agg(DISTINCT)` + cap, как у `aliases`); `teachers_needing_profile(min_reviews, limit, force=False, only_missing_subjects=False)`; `ensure_department(code)` (создаёт кафедру `1101 → институт №11`); `global_counters()`, `coverage_by_institute()`, `count_teachers_needing_profile()` |
+| `scraper/scraper/scheduler.py` | `canonical_subject_names()` в промпт; `profile_pending(force=…, only_missing_subjects=…, min_reviews=…)`; тик пропускается при активном ночном прогоне (`overnight_pid` в `/health`); `limit=settings.max_runs_per_tick` |
+| `scraper/scraper/__main__.py` | `reprofile --force` и `--only-missing-subjects`; новый `overnight`; `selftest` подчищает демо-материал (БД + MinIO) |
+| `backend/app/routers/tree.py` | `GET /tree/teachers/{id}/card` → `subjects` = `teacher.subjects_json` + предметы кафедры + `materials.discipline` (dedupe, ≤8) |
+| `scraper/scraper/storage.py` | **новый**: подписанный DELETE в MinIO на stdlib (AWS SigV4), без зависимости `minio` |
+| `backend/tests/test_teacher_card_subjects.py` | **новый**: временный преподаватель с `subjects_json = [«Физика», «Конструкция РДТТ»]` → карточка отдаёт оба, каскад `/tree/subjects/{id}/teachers` находит его, запись удаляется в `finally` |
+| `scraper/tests/test_profiler_subjects.py` | **новый**: 11 тестов (нормализация, каноникализация, сохранение реальных дисциплин, stub, промпт, `build_profile`) |
+| `backend/tests/test_api_smoke.py` | ожидания `items == total` заменены на `min(total, limit)` — преподавателей стало > 500 (эндпоинт отдаёт не больше `limit`) |
+
+### 2. Все 12 институтов, отзывы и материалы
+| Файл | Что именно |
+|---|---|
+| `scraper/seed/sources.yaml` | **+10 источников** институтов: №1 `avia` (staff-101/102/104/105/106), №2 `engines` (201..208), №4 `radioelectronics` (402..410), №6 `space` (601..614), №7 `robotics` (staff-701..707b), №9 `engineering` (902..914), №10 `foreign` (staff-i11..i15), №8 `computing` (staff-8), №11 `materials` (staff-11), №12 `production` (staff2/4/6/7/8/9). Вёрстка проверена живыми запросами: `<article>` + `data-table` + `ppc.php`. Потолки сняты: mai-sten 25→**400**, алфавитный список 25→**400**, studzona 10→**200**, И3 12→**30**, публикации 20→**60** (`max_files_per_page` 8→12) |
+| `scraper/scraper/teachers/resolver.py` | `ensure_department()` для кафедр, которых нет в справочнике (И11/И12); маппинг `I11 → И-11` (латиница из URL `staff-i11`) |
+| `scraper/scraper/teachers/normalize.py`, `adapters/mai_official.py` | `DEPARTMENT_RE` понимает 4-значные коды кафедр (1101/1201) |
+| `scraper/scraper/settings.py` | `max_runs_per_tick` (`SCRAPER_MAX_RUNS_PER_TICK`, деф. 2) |
+| `scraper/scraper/locks.py` | **новый**: lock-файл `/tmp/overnight.lock` с PID (`acquire`/`release`/`overnight_pid`) |
+| `scraper/scraper/overnight.py` | **новый**: ночной оркестратор — 4 фазы (институты → отзывы → материалы с бюджетом ингеста 15 → досье батчами по 25), `try/except` на каждый источник/батч, ожидание `cooldown+10 c` при 429, итоговая сводка по 12 институтам |
+| `.env.example` | `SCRAPER_MAX_RUNS_PER_TICK=2` (значения из `.env` не менялись) |
+
+### 3. Факты живых проверок
+| Проверка | Результат |
+|---|---|
+| `/health` scraper | `llm.primary.provider = gigachat`, `fallback = null` (DeepSeek не используется), `overnight_pid` |
+| `pytest tests -q` (scraper) | **200 passed in 14.17s** (было 189) |
+| `python -m tests.test_teacher_card_subjects` | **OK** (`card.subjects = ['Физика', 'Конструкция РДТТ']`, каскад нашёл id=532) |
+| `python -m tests.test_api_smoke` | **OK** |
+| Предметы преподавателей (живой GigaChat) | Абашев `#219` → `["ДиП", "Конструкция РДТТ", "Основы САПР"]`; Афонин `#26` → `["Микропроцессорная техника в приборах и системах", "Электротехника"]`, алиас «светлый джедай» сохранён |
+| `demo-material #18` | удалён из `materials` (каскад файлов/чанков), объект `6cc6d488…/demo-material.txt` удалён из bucket `materials`, элемент очереди #24 → `rejected` |
+| Прирост преподавателей (пока шла проверка) | 288 → **869** (И1 127, И2 143, И4 126, И10 122, И3 237 — по данным на 22:40) |
+
+
 ## 2026-12-10 — Фаза 4.2.1: багфикс по живым скринам (500 на `/materials/{id}`, каскадные справочники, умный поиск, промпт ИИ)
 
 Ветка: `feature/scraper`. Миграций нет. `docker compose restart backend frontend`
