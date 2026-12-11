@@ -152,7 +152,6 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
         bio_raw=teacher.bio_raw,
         requirements_summary=teacher.requirements_summary,
         exam_tips=teacher.exam_tips,
-        ai_assistant_instructions=teacher.ai_assistant_instructions,
         profile_updated_at=teacher.profile_updated_at,
         reviews=[
             TeacherReviewOut(

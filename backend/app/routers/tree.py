@@ -382,7 +382,6 @@ async def get_teacher_card(
         ),
         requirements_summary=teacher.requirements_summary,
         exam_tips=teacher.exam_tips,
-        ai_assistant_instructions=teacher.ai_assistant_instructions,
         reviews_count=teacher.reviews_count or 0,
         reviews=[
             TeacherReviewOut(

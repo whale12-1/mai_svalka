@@ -16,9 +16,18 @@ async def require_ingest_token(x_ingest_token: str | None = Header(default=None,
 
 
 async def require_admin(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> None:
-    """Админские ручки. Если ADMIN_API_TOKEN не задан в env — проверка выключается (локалка)."""
+    """Админские ручки — **fail-closed**.
+
+    Если `ADMIN_API_TOKEN` не задан в окружении, доступ ЗАКРЫТ (403): раньше пустой
+    токен означал «проверка выключена», и `GET /scraper/moderation` без авторизации
+    отдавал ссылки на личные репозитории студентов (аудит 11.12.2026, P0-4).
+    Для локальной отладки задайте `ADMIN_API_TOKEN` в `.env`.
+    """
     expected = settings.admin_api_token
     if not expected:
-        return
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "admin token is not configured (set ADMIN_API_TOKEN)",
+        )
     if not x_admin_token or not secrets.compare_digest(x_admin_token, expected):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "admin token required")

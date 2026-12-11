@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_db
 from ..deps import require_ingest_token
 from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
-from ..services.privacy import ANONYMOUS_TAG
+from ..services.privacy import ANONYMOUS_TAG, sanitize_filename, sanitize_title
+from ..services.teacher_verify import verify_author
 
 router = APIRouter(prefix="/internal", tags=["internal"])
 
@@ -70,9 +71,22 @@ async def ingest_material(
     tag_list = ["scraper"]
     if source_url:
         tag_list.append("auto-collected")
+    filename = file.filename or "file.bin"
     if anonymous:
         tag_list.append(ANONYMOUS_TAG)
         description = _neutral_description(description)
+        # Подпись автора публикуем ТОЛЬКО если она точно подтверждена справочником
+        # `teachers` (фамилия + первая буква имени). Иначе в публичном поле
+        # оказывалось ФИО студента-автора («Никулин С.П.», «Оценка:») — P0-2.
+        verified = await verify_author(db, teacher)
+        if verified is None:
+            teacher = ""
+            teacher_id = None
+        else:
+            teacher, teacher_id = verified
+        # Фамилия в заголовке/имени файла («ЛР4 6 Довженко») — P0-3.
+        title = sanitize_title(title) or "Учебный материал"
+        filename = sanitize_filename(filename)
 
     saved = await create_material_record(
         db,
@@ -85,7 +99,7 @@ async def ingest_material(
         type_=type,
         tags=tag_list,
         uploader_hash=None,
-        files=[(file.filename or "file.bin", data, file.content_type or "application/octet-stream")],
+        files=[(filename, data, file.content_type or "application/octet-stream")],
         institute_id=institute_id,
         subject_id=subject_id,
         teacher_id=teacher_id,

@@ -33,9 +33,16 @@ from .ai_service import extract_metadata_sync, get_embeddings
 from .config import settings
 from .services import extractors
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
-from .services.privacy import is_anonymous_material, sanitize_text
+from .services.privacy import is_anonymous_material, residual_pii, sanitize_text
 
 logger = logging.getLogger(__name__)
+
+#: Пометка материала, чей текст не удалось полностью обезличить: файл отдаётся,
+#: но в RAG он не попадает (аудит 11.12.2026, P0-1).
+PRIVACY_RESIDUAL_NOTE = (
+    "Студенческий материал: остаточные персональные данные не удалены — "
+    "индексация пропущена, файл доступен для скачивания."
+)
 
 celery_app = Celery("hub", broker=settings.redis_url, backend=settings.redis_url)
 celery_app.conf.update(
@@ -144,16 +151,35 @@ def _index_text(
 
     if anonymous:
         # Двойная защита (Фаза 6): scraper уже обезличил файл, но перед записью
-        # чанков повторно вырезаем ФИО/контакты/ссылки студентов — в RAG они
-        # попасть не должны даже гипотетически.
+        # чанков повторно вырезаем ФИО/контакты/ссылки/шифры групп. Если ПДн
+        # остались — строгий проход; если и он не помог, чанки НЕ пишем вовсе
+        # (аудит 11.12.2026, P0-1: «обезличено 8916 → 8916» было ложным успехом).
         before = len(extracted_text)
         extracted_text = sanitize_text(extracted_text)
+        residual = residual_pii(extracted_text)
+        if residual:
+            extracted_text = sanitize_text(extracted_text, strict=True)
+            residual = residual_pii(extracted_text)
         logger.info(
-            "Материал %s: студенческий архив — текст обезличен (%s → %s симв.)",
+            "Материал %s: студенческий архив — текст обезличен (%s → %s симв.), остаток: %s",
             material_id,
             before,
             len(extracted_text),
+            ",".join(residual) or "нет",
         )
+        if residual:
+            logger.warning(
+                "privacy_residual material=%s categories=%s — чанки не записаны",
+                material_id,
+                ",".join(residual),
+            )
+            with _db_engine().begin() as conn:
+                conn.execute(
+                    text("DELETE FROM document_chunks WHERE material_id = :id"),
+                    {"id": material_id},
+                )
+            update_status(material_id, "ready", PRIVACY_RESIDUAL_NOTE)
+            return
 
     if not extracted_text.strip():
         logger.warning("Материал %s: текст не извлечён вообще", material_id)

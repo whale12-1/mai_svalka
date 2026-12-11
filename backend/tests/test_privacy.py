@@ -16,8 +16,12 @@ from app.services.privacy import (
     REDACTED,
     contains_pii,
     is_anonymous_material,
+    neutral_anonymous_filename,
     public_tags,
+    residual_pii,
+    sanitize_filename,
     sanitize_text,
+    sanitize_title,
 )
 
 
@@ -91,6 +95,58 @@ def check_empty_input() -> bool:
     return sanitize_text("") == "" and sanitize_text(None) == ""
 
 
+def check_audit_traps_2026_12_11() -> bool:
+    """Реальные утечки из аудита: комментарий-префикс, метка без двоеточия, группа без года."""
+    traps = "\n".join(
+        (
+            "2 * Студент гр. М8О-307Б Клименко В. М.",
+            "Выполнила студентка группы М8О-307Б Довженко",
+            "Студент группы М8О-307 МАИ Довженко",
+            "Группа: М8О-407Б",
+        )
+    )
+    cleaned = sanitize_text(traps)
+    leaked = ("Клименко", "Довженко", "М8О-307Б", "М8О-307", "М8О-407Б")
+    return all(fragment not in cleaned for fragment in leaked) and REDACTED in cleaned
+
+
+def check_study_text_not_redacted() -> bool:
+    """Обычный текст лекции не должен превращаться в «[скрыто]»."""
+    text = "Студенты выполняют работу по вариантам 1-3.\nСтудент 1 курса изучает физику."
+    return sanitize_text(text) == text
+
+
+def check_teacher_lines_survive() -> bool:
+    text = "Проверил: доц. Петров П.П.\nПреподаватель: Сидоров С.С."
+    return sanitize_text(text) == text
+
+
+def check_title_and_filename_without_surname() -> bool:
+    return (
+        sanitize_title("ЛР4 6 Довженко") == "Лабораторная работа 4"
+        and sanitize_title("ЛР7 Довженко") == "Лабораторная работа 7"
+        and sanitize_filename("ЛР4_6_Довженко.md") == "Лабораторная_работа_4.md"
+        and "Довженко" not in sanitize_filename("ЛР7_Довженко.md")
+        and sanitize_title("Учебный материал 3") == "Учебный материал 3"
+    )
+
+
+def check_residual_pii_categories() -> bool:
+    hits = residual_pii("Студентка гр. М8О-307Б, почта student@example.com")
+    return (
+        "group" in hits
+        and "email" in hits
+        and residual_pii("Обычный текст конспекта без данных") == []
+    )
+
+
+def check_neutral_filename() -> bool:
+    return (
+        neutral_anonymous_filename(117, "MD") == "material_117.md"
+        and neutral_anonymous_filename(5) == "material_5.bin"
+    )
+
+
 def main() -> int:
     results = {
         "student_lines": check_student_lines_redacted(),
@@ -100,6 +156,13 @@ def main() -> int:
         "anonymous_flag": check_anonymous_flag(),
         "contains_pii": check_contains_pii(),
         "empty": check_empty_input(),
+        # Аудит 11.12.2026 (P0-1/P0-3): реальные ловушки из живых материалов.
+        "audit_traps": check_audit_traps_2026_12_11(),
+        "study_text_kept": check_study_text_not_redacted(),
+        "teacher_lines_kept": check_teacher_lines_survive(),
+        "title_filename": check_title_and_filename_without_surname(),
+        "residual_pii": check_residual_pii_categories(),
+        "neutral_filename": check_neutral_filename(),
     }
     for name, passed in results.items():
         print(f"{'OK  ' if passed else 'FAIL'} {name}")

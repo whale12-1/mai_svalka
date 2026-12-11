@@ -3,7 +3,7 @@ import json
 import asyncio
 import hashlib
 import redis.asyncio as redis  # <-- ДОБАВЛЕНО ДЛЯ КЭША
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select, text, func, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_db
@@ -15,6 +15,7 @@ from ..llm_client import provider_used
 from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
+from ..services.rate_limit import ai_rate_limiter
 from ..services.teacher_context import (
     build_teacher_context,
     detect_teachers,
@@ -26,12 +27,16 @@ from ..services.teacher_context import (
 
 router = APIRouter(prefix="/search", tags=["search"])
 
+#: Имя анонимного cookie (`app/auth.py`): по нему считается лимит ИИ.
+ANON_COOKIE = "anon_token"
+
 # Инициализируем клиент Redis (он будет переиспользоваться)
 redis_client = redis.from_url(settings.redis_url, decode_responses=True)
 
 # Версия формата ответа `/search/ai` в ключе кэша: старые записи без новых полей
 # (`source_items`, `department_code`) и с прежним промптом больше не отдаются.
-AI_ANSWER_CACHE_VERSION = "v3"
+# v4 — усиленное правило 6 (запрет шифров групп и упоминаний студентов).
+AI_ANSWER_CACHE_VERSION = "v4"
 
 
 async def materials_version(db: AsyncSession) -> str:
@@ -185,9 +190,18 @@ async def search(
         message=fallback_message if total > 0 else "Совсем ничего не найдено 😔"
     )
 
+def _client_ip(request: Request) -> str | None:
+    """IP клиента с учётом прокси (`X-Forwarded-For` от Vite/nginx)."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip() or None
+    return request.client.host if request.client else None
+
+
 @router.get("/ai")
 async def ai_search(
-    q: str = Query(..., description="Ваш вопрос"),
+    request: Request,
+    q: str = Query(..., min_length=2, max_length=500, description="Ваш вопрос"),
     institute_id: int | None = Query(default=None, ge=1),
     subject_id: int | None = Query(default=None, ge=1),
     teacher_id: int | None = Query(default=None, ge=1),
@@ -196,6 +210,21 @@ async def ai_search(
     ),
     db: AsyncSession = Depends(get_db),
 ):
+    # Лимиты платного провайдера — ДО кэша, эмбеддингов и любых вызовов LLM
+    # (аудит 11.12.2026, P0-5: лимитов не было вовсе).
+    decision = await ai_rate_limiter.check(
+        token=request.cookies.get(ANON_COOKIE), ip=_client_ip(request)
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Слишком много запросов к ИИ. "
+                "Лимит: 10 в час на пользователя, 60 в час на адрес, 300 в сутки."
+            ),
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
+
     # Явные теги контекста: ветка дерева, в которой ищем (фундамент «Решить своё ДЗ здесь»).
     requested = build_search_filters(
         institute_id=institute_id,

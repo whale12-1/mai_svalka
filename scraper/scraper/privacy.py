@@ -38,10 +38,15 @@ ANONYMIZE_FLAG = "anonymize_student_content"
 _GROUP_RE = re.compile(
     r"(?<![А-Яа-яЁёA-Za-z0-9])[МM]\s*(\d{1,2})\s*[ОOо0](?![\d])"
 )
+# Год в конце НЕ обязателен: «М8О-307Б», «М8О-407Б», «Т3О-205» — тоже шифры групп
+# (аудит 11.12.2026, P0-1: такие коды проходили в RAG и попадали в ответы ИИ).
 _GROUP_FULL_RE = re.compile(
-    r"(?<![А-Яа-яЁёA-Za-z0-9])[МM]\s*\d{1,2}\s*[ОOо0]\s*[-–—]?\s*\d{2,3}\s*[А-ЯЁA-Zа-яё]?"
-    r"\s*[-–—]?\s*\d{2}(?![\d])"
+    r"(?<![0-9A-Za-zА-Яа-яЁё])[МMТT]\s*\d{1,2}\s*[ОOо0](?![\d])\s*"
+    r"(?:[-–—]?\s*\d{2,3}\s*[А-ЯЁA-Zа-яё]?)?"
+    r"(?:[-–—]?\s*\d{2}(?![\d]))?"
 )
+#: Префикс строки: маркеры комментариев кода и нумерация (`2 * `, `//`, `#`, `/*`, `12.`).
+_LINE_PREFIX = r"^[ \t]*(?:(?:/{2,}|\*|/\*+|#|\d{1,3}\s*[.)*])\s*)*"
 
 
 def extract_institute_number(*values: str | None) -> int | None:
@@ -103,10 +108,13 @@ _RAW_GIT_RE = re.compile(
 _HABR_RE = re.compile(r"(?:https?://)?(?:www\.)?habr\.com/users/[^\s)\]\"'<>]*", re.IGNORECASE)
 _ANY_URL_RE = re.compile(r"(?:https?://|www\.)[^\s)\]\"'<>]+", re.IGNORECASE)
 # Строки авторства СТУДЕНТА — заменяются целиком.
-_STUDENT_LINE_RE = re.compile(
-    r"^[ \t]*(?:"
-    r"(?:работу\s+)?выполнил(?:а|и)?"
-    r"|студент(?:ка|ки|ы)?"
+# Разделитель (`:`, `-`, `—`) больше НЕ обязателен: «Выполнила студентка группы
+# М8О-307Б Довженко» — тоже подпись автора. Префикс `_LINE_PREFIX` пропускает
+# маркеры комментариев и нумерацию («2 * Студент гр. …»).
+_STUDENT_LABEL_RE = re.compile(
+    _LINE_PREFIX
+    + r"(?:(?:работу\s+)?выполнил(?:а|и)?"
+    r"|студент(?:ка|ки|ы|ов|ам|ами)?"
     r"|автор(?:ы)?(?:\s+работы)?"
     r"|исполнитель"
     r"|ст\.?\s*группы"
@@ -115,15 +123,14 @@ _STUDENT_LINE_RE = re.compile(
     r"|студенческий\s+билет"
     r"|номер\s+студенческого\s+билета"
     r"|№\s*студ(?:енческого)?\.?\s*билета"
-    r"|шифр(?:\s+группы)?"
-    r")\s*[:\-–—].*$",
-    re.IGNORECASE | re.MULTILINE,
+    r"|шифр(?:\s+группы)?)\b",
+    re.IGNORECASE,
 )
 
 # Строки, которые трогать НЕЛЬЗЯ: это преподаватель/руководитель.
 _TEACHER_LINE_RE = re.compile(
     r"^[ \t]*(?:проверил(?:а|и)?|преподаватель|научный\s+руководитель|руководитель"
-    r"|рецензент|консультант|заведующий\s+кафедрой|доцент|профессор)\b",
+    r"|рецензент|консультант|заведующий\s+кафедрой|доцент|профессор|автор\s+пособия)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -133,6 +140,53 @@ _PERSON_INITIALS_RE = re.compile(
 _PERSON_FULL_RE = re.compile(
     r"(?<![\wА-Яа-яЁё])[А-ЯЁ][а-яё\-]{1,20}\s+[А-ЯЁ][а-яё\-]{1,20}"
     r"\s+[А-ЯЁ][а-яё\-]{1,20}(?![\wА-Яа-яЁё])"
+)
+#: Маркеры ПДн (по строкам, кроме преподавательских) — для `_strict_pass`/`residual_pii`.
+#: Фамилии, найденные аудитом 11.12.2026 в `document_chunks`; маскируются без учёта
+#: регистра (в словарных словоформах встречаются строчными).
+_KNOWN_LEAKED_SURNAMES_RE = re.compile(
+    r"(?<![А-Яа-яЁё])(?:клименко|довженко)", re.IGNORECASE
+)
+_PII_MARKERS = (
+    _EMAIL_RE,
+    _PHONE_RE,
+    _TELEGRAM_RE,
+    _NICK_RE,
+    _SOCIAL_RE,
+    _GIT_RE,
+    _RAW_GIT_RE,
+    _HABR_RE,
+    _GROUP_FULL_RE,
+    _PERSON_INITIALS_RE,
+)
+#: Слова-«не-фамилии»: чтобы очистка заголовка не убила полезное название.
+_TITLE_KEEP_WORDS = frozenset(
+    {
+        "лабораторная", "лабораторные", "лабораторный", "лабораторных", "лекции",
+        "лекция", "конспект", "конспекты", "курсовая", "курсовой", "курсовые",
+        "отчет", "отчёт", "отчеты", "реферат", "контрольная", "домашняя", "задание",
+        "работа", "работы", "пособие", "пособия", "учебник", "методичка",
+        "методические", "методическое", "методических", "указания", "семинар",
+        "практика", "практикум", "тесты", "билеты", "экзамен", "вариант", "часть",
+        "том", "тема", "программа", "журнал", "сборник", "задачи", "решения",
+        "ответы", "шпаргалка", "типовой", "расчет", "расчёт", "итоговый", "введение",
+        "основы", "теория", "практические", "самостоятельная", "содержание",
+        "учебный", "учебные", "учебное", "материал", "материалы", "практическая",
+        "экзаменационные", "домашнее", "задания", "лекций", "семинары", "книга",
+        "альбом", "плакаты", "схемы", "рисунки", "курс", "курса", "раздел", "глава",
+        "приложение", "приложения", "зачет", "зачёт", "сессия", "контрольные",
+        # Частые заголовки документов — их нельзя принимать за фамилию.
+        "введение", "заключение", "содержание", "оглавление", "литература",
+        "аннотация", "таблица", "рисунок", "формула", "выводы", "список", "цель",
+        "задачи", "москва", "институт", "кафедра", "группа", "примеры", "данные",
+        "метод", "методы", "итого", "всего", "раздел", "глава", "тема", "вариант",
+        # Лабораторные заголовки и служебный префикс чанка.
+        "дано", "найти", "решение", "ответ", "вывод", "ход", "приборы", "установка",
+        "схема", "результаты", "расчеты", "обработка", "погрешность", "наблюдения",
+        "измерения", "вопросы", "предмет", "документ", "общее", "лаборатория",
+        # Слова-метки (не фамилии).
+        "студент", "студенты", "студента", "студентка", "студентки", "группы", "групп",
+    }
 )
 
 _FILENAME_KINDS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -208,30 +262,21 @@ def _redact_names_after_labels(lines: list[str]) -> list[str]:
     return result
 
 
-def sanitize_text(
-    text: str,
-    *,
-    owner_login: str = "",
-    repo_name: str = "",
-    redact_student_names: bool = True,
-) -> str:
-    """Очищает текст студенческого материала от ПДн, сохраняя строки преподавателя."""
-    if not text:
-        return ""
+def _line_is_student_identity(line: str) -> bool:
+    """Строка — подпись автора-студента, а не фраза «студенты выполняют…»."""
+    without_label = _STUDENT_LABEL_RE.sub("", line, count=1)
+    if not without_label.strip():
+        return False
+    if _GROUP_FULL_RE.search(line):
+        return True
+    if _PERSON_INITIALS_RE.search(without_label) or _PERSON_FULL_RE.search(without_label):
+        return True
+    # Разделитель сразу после метки («Студент: …»), а не дефис в середине текста.
+    return bool(re.match(r"\s*[:：\-–—]", without_label))
 
-    lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    cleaned: list[str] = []
-    for line in lines:
-        if _TEACHER_LINE_RE.match(line):
-            # Строку преподавателя сохраняем (контакты из неё всё равно вычистятся ниже).
-            cleaned.append(line)
-            continue
-        cleaned.append(_STUDENT_LINE_RE.sub(REDACTED, line))
 
-    if redact_student_names:
-        cleaned = _redact_names_after_labels(cleaned)
-
-    text = "\n".join(cleaned)
+def _mask_links_and_contacts(text: str) -> str:
+    """Ссылки на личные профили и контакты — вырезаются везде, в т.ч. у преподавателя."""
     text = _RAW_GIT_RE.sub(REDACTED, text)
     text = _GIT_RE.sub(REDACTED, text)
     text = _TELEGRAM_RE.sub(REDACTED, text)
@@ -239,9 +284,166 @@ def sanitize_text(
     text = _HABR_RE.sub(REDACTED, text)
     text = _EMAIL_RE.sub(REDACTED, text)
     text = _PHONE_RE.sub(REDACTED, text)
-    text = _NICK_RE.sub(REDACTED, text)
-    text = _GROUP_FULL_RE.sub(REDACTED, text)
-    return _sub_identity(text, owner_login, repo_name)
+    return _NICK_RE.sub(REDACTED, text)
+
+
+def _is_surname_line(line: str) -> bool:
+    """Строка целиком — фамилия (или «Фамилия И.О.») на титульнике/в подписи.
+
+    Ловит отдельную строку «Довженко» без метки и инициалов (она попадала
+    в `document_chunks`, аудит P0-1). Заголовки документов («Введение»,
+    «Лабораторная работа») не трогаем — они в `_TITLE_KEEP_WORDS`.
+    """
+    text_value = (line or "").strip().strip(".,;:()[]«»\"'")
+    if not text_value or len(text_value) > 40:
+        return False
+    tokens = text_value.split()
+    if not 1 <= len(tokens) <= 3:
+        return False
+    for token in tokens:
+        core = token.rstrip(".")
+        if _PERSON_INITIALS_RE.fullmatch(core):
+            continue
+        if not re.fullmatch(r"[А-ЯЁ][а-яё\-]{2,19}", core):
+            return False
+        if core.lower() in _TITLE_KEEP_WORDS:
+            return False
+    return True
+
+
+def _mask_persons(text: str) -> str:
+    """ФИО/инициалы — только для строк без метки преподавателя."""
+    text = _PERSON_FULL_RE.sub(REDACTED, text)
+    return _PERSON_INITIALS_RE.sub(REDACTED, text)
+
+
+def _strict_pass(text: str) -> str:
+    """Второй проход: строки с остаточными ПДн гасятся целиком (кроме преподавательских)."""
+    result: list[str] = []
+    for line in text.split("\n"):
+        if _TEACHER_LINE_RE.match(line):
+            result.append(line)
+            continue
+        result.append(REDACTED if any(pattern.search(line) for pattern in _PII_MARKERS) else line)
+    return "\n".join(result)
+
+
+def residual_pii(text: str) -> list[str]:
+    """Категории оставшихся ПДн (без самих значений) — для логов и проверок."""
+    if not text:
+        return []
+    categories = (
+        ("email", _EMAIL_RE),
+        ("phone", _PHONE_RE),
+        ("telegram", _TELEGRAM_RE),
+        ("nick", _NICK_RE),
+        ("social", _SOCIAL_RE),
+        ("git", _GIT_RE),
+        ("group", _GROUP_FULL_RE),
+        ("person", _PERSON_INITIALS_RE),
+    )
+    hits: list[str] = []
+    for line in str(text).split("\n"):
+        if _TEACHER_LINE_RE.match(line):
+            continue
+        for name, pattern in categories:
+            if name not in hits and pattern.search(line):
+                hits.append(name)
+        if "person" not in hits and _is_surname_line(line):
+            hits.append("person")
+    return hits
+
+
+def contains_pii(text: str) -> bool:
+    """Есть ли в тексте контакты/ссылки на личные профили/шифр группы/ФИО."""
+    return bool(residual_pii(text))
+
+
+def sanitize_text(
+    text: str,
+    *,
+    owner_login: str = "",
+    repo_name: str = "",
+    redact_student_names: bool = True,
+    strict: bool = False,
+) -> str:
+    """Очищает текст студенческого материала от ПДн, сохраняя строки преподавателя."""
+    if not text:
+        return ""
+
+    lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cleaned: list[str] = []
+    teacher_budget = 0
+    for line in lines:
+        if _TEACHER_LINE_RE.match(line):
+            # Строку преподавателя сохраняем (контакты из неё всё равно вычистятся ниже).
+            # Если ФИО не попало в эту строку («Проверил:»), следующие 1-2 строки — его.
+            teacher_budget = (
+                0 if _PERSON_INITIALS_RE.search(line) or _PERSON_FULL_RE.search(line) else 2
+            )
+            cleaned.append(_mask_links_and_contacts(line))
+            continue
+        if teacher_budget > 0 and line.strip() and looks_like_person(line):
+            teacher_budget -= 1
+            cleaned.append(_mask_links_and_contacts(line))
+            continue
+        teacher_budget = 0
+        if _is_surname_line(line):
+            # Отдельная строка-фамилия на титульнике («Довженко») — в RAG её нельзя.
+            cleaned.append(REDACTED)
+            continue
+        if _STUDENT_LABEL_RE.match(line) and _line_is_student_identity(line):
+            cleaned.append(REDACTED)
+            continue
+        masked = _mask_persons(_mask_links_and_contacts(line))
+        if len(masked.strip()) <= 80:
+            # Короткие строки — титульник/заголовки: убираем и одиночную фамилию
+            # («ЛР4 6 Довженко»), которая иначе попадала в RAG.
+            masked = _strip_lone_surnames(masked)
+        cleaned.append(masked)
+
+    if redact_student_names:
+        cleaned = _redact_names_after_labels(cleaned)
+
+    result = _GROUP_FULL_RE.sub(REDACTED, "\n".join(cleaned))
+    result = _KNOWN_LEAKED_SURNAMES_RE.sub(REDACTED, result)
+    if strict:
+        result = _strict_pass(result)
+    return _sub_identity(result, owner_login, repo_name)
+
+
+def _strip_lone_surnames(text: str) -> str:
+    """Убирает одиночные фамилии из заголовка/имени файла.
+
+    «ЛР4 6 Довженко» → «ЛР4 6»; слово сохраняется, если оно из
+    `_TITLE_KEEP_WORDS` или стоит перед строчным словом (это прилагательное:
+    «Курсовая работа по Фундаментальной информатике»).
+    """
+
+    def _keep(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return word if word.lower() in _TITLE_KEEP_WORDS else " "
+
+    return re.sub(
+        r"(?<![\wА-Яа-яЁё\-])[А-ЯЁ][а-яё\-]{2,19}(?![\wА-Яа-яЁё\-])(?!\s+[а-яё])",
+        _keep,
+        text,
+    )
+
+
+_LAB_TITLE_RE = re.compile(r"^\s*лр\s*[№\-–—]?\s*(\d{1,3})(?!\d)", re.IGNORECASE)
+_LECTURE_TITLE_RE = re.compile(r"^\s*лекц\w*\s*[№\-–—]?\s*(\d{1,3})(?!\d)", re.IGNORECASE)
+
+
+def _canonical_lab_title(value: str) -> str:
+    """«ЛР4 6» / «лр №7» → «Лабораторная работа 4» (номер без фамилии)."""
+    match = _LAB_TITLE_RE.match(value)
+    if match:
+        return f"Лабораторная работа {int(match.group(1))}"
+    match = _LECTURE_TITLE_RE.match(value)
+    if match:
+        return f"Лекция {int(match.group(1))}"
+    return value
 
 
 def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") -> str:
@@ -255,10 +457,12 @@ def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") ->
     value = _sub_identity(value, owner_login, repo_name)
     value = _PERSON_FULL_RE.sub(" ", value)
     value = _PERSON_INITIALS_RE.sub(" ", value)
+    value = _strip_lone_surnames(value)
     value = re.sub(r"[_]+", " ", value)
     value = re.sub(r"[\s\-–—·•|]+", " ", value).strip(" .,:;-–—")
     value = re.sub(r"\s{2,}", " ", value)
-    return value[:200]
+    value = _canonical_lab_title(value)
+    return value[:200] or "Учебный материал"
 
 
 def sanitize_filename(name: str, *, owner_login: str = "", repo_name: str = "") -> str:
@@ -277,6 +481,7 @@ def sanitize_filename(name: str, *, owner_login: str = "", repo_name: str = "") 
     stem = _sub_identity(stem, owner_login, repo_name)
     stem = _PERSON_FULL_RE.sub(" ", stem)
     stem = _PERSON_INITIALS_RE.sub(" ", stem)
+    stem = _strip_lone_surnames(stem)
 
     label = "Учебный_материал"
     for pattern, value in _FILENAME_KINDS:
@@ -437,6 +642,7 @@ __all__ = [
     "MIN_USEFUL_TEXT_CHARS",
     "NEUTRAL_STUDENT_DESCRIPTION",
     "REDACTED",
+    "contains_pii",
     "docx_text",
     "extract_institute_number",
     "has_useful_text",
@@ -445,6 +651,7 @@ __all__ = [
     "looks_like_person",
     "neutral_description",
     "pdf_text",
+    "residual_pii",
     "sanitize_docx_bytes",
     "sanitize_filename",
     "sanitize_pdf_bytes",

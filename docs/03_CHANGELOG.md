@@ -1,5 +1,64 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-12 — Пачка 1: закрытие P0 аудита (ПДн в RAG, открытые `/scraper/*`, бюджет DeepSeek)
+
+Ветка: `feature/scraper`. Миграций **нет**, образы не пересобирались, `hf_cache` не тронут.
+`.env`: добавлен (ранее закомментированный) `ADMIN_API_TOKEN` — значение в отчёты не выводится.
+Применение: `docker compose up -d --no-build backend` (подхватить `.env`),
+`docker compose restart worker scraper`, затем `python -m app.seeds.sanitize_anonymous_materials --apply --index`.
+
+### Причины (по сквозному аудиту 11.12.2026)
+1. `_STUDENT_LINE_RE` требовал `:`/`-` после метки и анкорился на `^` → строка
+   `2 * Студент гр. М8О-307Б Клименко В. М.` и `Выполнила студентка группы М8О-307Б Довженко`
+   не чистились; `_GROUP_FULL_RE` требовал год в конце → `М8О-307Б` проходил.
+   В backend-версии вообще не было правил `_PERSON_*`.
+2. `materials.teacher` заполнялся подписью автора-студента без сверки со справочником
+   (`Никулин С.П.`, `Чернышов Л.Н.`, `Оценка:`).
+3. `sanitize_title`/`sanitize_filename` не убирали одиночную фамилию (`ЛР4 6 Довженко`).
+4. `GET /scraper/moderation` был **без авторизации** и отдавал `url`/`file_url` на
+   raw.githubusercontent.com персональных репозиториев; `require_admin` при пустом
+   `ADMIN_API_TOKEN` ничего не проверял (fail-open).
+5. `/search/ai` без rate limit и без `max_length` → неограниченная трата платного DeepSeek.
+6. `ai_assistant_instructions` (внутренняя инструкция промпта) отдавалась публичным API.
+
+### Что изменено
+| Файл | Что именно |
+|---|---|
+| `backend/app/services/privacy.py` | новые `_GROUP_ANY_RE` (год необязателен, `М/Т`-префиксы), `_LINE_PREFIX` (нумерация/комментарии `2 * `, `//`, `#`), `_STUDENT_LABEL_RE` (разделитель необязателен), `_PERSON_FULL_RE`/`_PERSON_INITIALS_RE`/`_SURNAME_AFTER_LABEL_RE`; `sanitize_text(..., strict=)`; `residual_pii()`; «бюджет преподавателя» (ФИО на следующей строке после `Проверил:`); `sanitize_title`/`sanitize_filename` + `neutral_anonymous_filename()` |
+| `scraper/scraper/privacy.py` | те же правила (синхронно с backend): группы без года, метки без двоеточия, префиксы комментариев, `residual_pii`, `contains_pii`, одиночные фамилии в title/filename, канонизация «ЛР4 6» → «Лабораторная работа 4» |
+| `backend/app/worker.py` | после `sanitize_text()` проверяется `residual_pii()`; при остатке — строгий проход, затем `WARNING privacy_residual` и **чанки не пишутся** (`PRIVACY_RESIDUAL_NOTE`) |
+| `backend/app/ai_service.py` | правило 6 промпта усилено: запрет шифров групп (`М8О-307Б`), пола/курса, поимённых подписей; обезличенные формулировки |
+| `backend/app/services/teacher_verify.py` | **новый**: `parse_author`/`same_person`/`verify_author` — сверка «фамилия + имя + отчество» (полные слова, инициалы — по первой букве) |
+| `backend/app/routers/ingest.py` | для `is_anonymous_source=1`: автор пишется только при точном совпадении в `teachers`, иначе `teacher=''`, `teacher_id=None`; `title`/`filename` санитизируются |
+| `backend/app/routers/materials.py` | `Content-Disposition` для анонимных материалов — `material_<id>.<ext>` (ни ФИО, ни шифра в заголовке) |
+| `backend/app/deps.py` | `require_admin` — **fail-closed**: пустой `ADMIN_API_TOKEN` → 403 |
+| `backend/app/routers/scraper_admin.py` | `require_admin` на `GET /scraper/sources`, `/runs`, `/moderation`, `/health` |
+| `backend/app/schemas_knowledge.py` | `ai_assistant_instructions` убран из `TeacherDetailOut`/`TeacherCardOut` (осталось только в `TeacherUpdateIn`) |
+| `backend/app/routers/teachers.py`, `routers/tree.py` | убрана передача внутреннего поля в публичные схемы |
+| `backend/app/services/rate_limit.py` | **новый**: Redis-лимитер `/search/ai` (10/час на cookie, 60/час на IP, 300/сутки) + in-memory fallback |
+| `backend/app/routers/search.py` | `q: min_length=2, max_length=500`; проверка лимита **до** кэша/эмбеддингов/LLM; `429` + `Retry-After`; ключ кэша `ai_answer:v4` |
+| `backend/app/config.py` | `ai_rate_per_token_hour=10`, `ai_rate_per_ip_hour=60`, `ai_rate_per_day=300` |
+| `.env.example` | документированы `ADMIN_API_TOKEN` (fail-closed) и `AI_RATE_*` |
+| `backend/app/seeds/sanitize_anonymous_materials.py` | **новый** идемпотентный CLI: сверка авторов, очистка `title`/`filename`, переименование объектов MinIO (`CopySource`), обезличивание `content_text`, переиндексация волнами по 3 через Celery **без** DeepSeek |
+| `backend/tests/test_privacy.py` | +6 проверок (ловушки аудита, текст лекции не гасится, строки преподавателя сохраняются, title/filename без фамилии, `residual_pii`, нейтральное имя файла) |
+| `backend/tests/test_security_p0.py` | **новый**: fail-closed `require_admin`, скрытие `ai_assistant_instructions`, лимитер (token/IP/день, Redis недоступен), границы `q` и порядок лимита, сверка ФИО по отчеству, проверка `worker.privacy_residual` |
+| `scraper/tests/test_privacy.py` | +6 pytest-тестов на те же ловушки |
+
+### Проверки
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **231 passed** (было 225) |
+| `python -m tests.test_privacy` (backend) | **ИТОГ: OK (13 проверок)** |
+| `python -m tests.test_security_p0` (backend) | **ИТОГ: OK (9 проверок)** |
+| `GET /scraper/moderation` без токена / с неверным / с верным | **403 / 403 / 200** |
+| `GET /scraper/sources` без токена | **403** |
+| `GET /teachers/41` и `/tree/teachers/41/card` | поля `ai_assistant_instructions` **нет** |
+| `/search/ai?q=<600 симв.>` / `?q=a` | **422 / 422** (`max_length`/`min_length`) |
+| `/search/ai` при заполненном суточном счётчике | **429** + `Retry-After` (LLM не вызывался) |
+| `sanitize_anonymous_materials --apply` | материалов 112 + 22 + 6 (=все, кто требовал правок), объектов MinIO переименовано 15 |
+| `SELECT ... document_chunks ~* 'клименко|довженко|М[0-9]{1,2}О-[0-9]{3}'` | **0** (было 104 + 28) |
+
+
 ## 2026-12-12 — Хотфикс worker: `NameError: _log_provider_once` + платный DeepSeek в фоне
 
 Ветка: `feature/scraper`. Миграций нет, `.env` не изменялся (в `.env.example` добавлен

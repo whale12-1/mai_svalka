@@ -28,7 +28,11 @@ from ..services import extractors
 from ..services.downloads import content_disposition
 from ..services.material_types import normalize_material_type
 from ..services.materials_service import create_material_record, resolve_material_links
-from ..services.privacy import public_tags
+from ..services.privacy import (
+    is_anonymous_material,
+    neutral_anonymous_filename,
+    public_tags,
+)
 
 router = APIRouter(prefix="/materials", tags=["materials"])
 
@@ -328,12 +332,18 @@ async def download_file(
     db: AsyncSession = Depends(get_db),
 ):
     """Отдаёт файл из MinIO. Заголовок по RFC 6266: `filename*` + ASCII-фолбэк."""
-    file_record = (await db.execute(
-        select(MaterialFile).where(MaterialFile.storage_key == key)
-    )).scalar_one_or_none()
+    row = (
+        await db.execute(
+            select(MaterialFile, Material)
+            .join(Material, Material.id == MaterialFile.material_id)
+            .where(MaterialFile.storage_key == key)
+        )
+    ).first()
 
-    if not file_record:
+    if not row:
         raise HTTPException(404, "File not found")
+
+    file_record, material = row
 
     try:
         response = storage.client().get_object(settings.minio_bucket, key)
@@ -342,7 +352,15 @@ async def download_file(
 
     # PDF удобнее читать в браузере, всё остальное — скачивать.
     inline = bool(not download and (file_record.mime_type or "") == INLINE_MIME)
-    headers = {"Content-Disposition": content_disposition(file_record.filename, inline=inline)}
+    # Студенческий архив: в HTTP-заголовок не должно попасть ни ФИО, ни шифр
+    # группы — ни в `filename*`, ни в ASCII-фолбэке (аудит 11.12.2026, P0-3).
+    display_name = file_record.filename
+    if is_anonymous_material(material.tags):
+        extension = ""
+        if display_name and "." in display_name:
+            extension = display_name.rsplit(".", 1)[-1]
+        display_name = neutral_anonymous_filename(material.id, extension)
+    headers = {"Content-Disposition": content_disposition(display_name, inline=inline)}
     # Значения из ORM читаем ДО commit: после UPDATE объект может быть помечен
     # устаревшим, а ленивая догрузка в AsyncSession → MissingGreenlet.
     media_type = file_record.mime_type

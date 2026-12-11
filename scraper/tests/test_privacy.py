@@ -16,6 +16,7 @@ from scraper.privacy import (
     is_anonymous_source,
     neutral_description,
     pdf_text,
+    residual_pii,
     sanitize_docx_bytes,
     sanitize_filename,
     sanitize_pdf_bytes,
@@ -175,3 +176,47 @@ def test_docx_text_and_metadata_wipe() -> None:
     with zipfile.ZipFile(io.BytesIO(cleaned)) as archive:
         core = archive.read("docProps/core.xml").decode("utf-8")
     assert "Иванов" not in core
+
+
+# --- Ловушки живого аудита 11.12.2026 (P0-1 / P0-3) ------------------------------
+
+def test_audit_traps_are_redacted() -> None:
+    traps = (
+        "2 * Студент гр. М8О-307Б Клименко В. М.\n"
+        "Выполнила студентка группы М8О-307Б Довженко\n"
+        "Студент группы М8О-307 МАИ Довженко\n"
+        "Группа: М8О-407Б"
+    )
+    cleaned = sanitize_text(traps)
+    for fragment in ("Клименко", "Довженко", "М8О-307Б", "М8О-307", "М8О-407Б"):
+        assert fragment not in cleaned, fragment
+
+
+def test_group_code_without_year_removed_anywhere() -> None:
+    cleaned = sanitize_text("Отчёт по М8О-307Б и T3O-205 отправлен.")
+    assert "М8О-307Б" not in cleaned
+    assert "T3O-205" not in cleaned
+
+
+def test_study_text_is_not_redacted() -> None:
+    text = "Студенты выполняют работу по вариантам 1-3.\nСтудент 1 курса изучает физику."
+    assert sanitize_text(text) == text
+
+
+def test_teacher_lines_with_initials_kept() -> None:
+    text = "Проверил: доц. Петров П.П.\nПреподаватель: Сидоров С.С."
+    assert sanitize_text(text) == text
+
+
+def test_title_and_filename_drop_lone_surname() -> None:
+    assert sanitize_title("ЛР4 6 Довженко") == "Лабораторная работа 4"
+    assert sanitize_filename("ЛР4_6_Довженко.md") == "Лабораторная_работа_4.md"
+    assert "Довженко" not in sanitize_title("ЛР7 Довженко")
+    assert sanitize_title("Учебный материал 3") == "Учебный материал 3"
+
+
+def test_residual_pii_detects_and_clears() -> None:
+    cleaned = sanitize_text("Клименко В. М. написал конспект.")
+    assert "Клименко" not in cleaned
+    assert residual_pii(cleaned) == []
+    assert residual_pii("группа М8О-307Б") != []

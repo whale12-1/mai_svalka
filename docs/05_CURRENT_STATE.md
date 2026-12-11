@@ -1,5 +1,65 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-4 Пачка 1 — закрытие P0 сквозного аудита (2026-12-12)
+
+Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `hf_cache` не тронут.
+`.env`: раскомментирован и заполнен `ADMIN_API_TOKEN` (32 символа; значение в отчёты не выводится).
+Применение: `docker compose up -d --no-build backend` → `restart worker scraper` →
+`python -m app.seeds.sanitize_anonymous_materials --apply --mask-chunks [--index]`.
+
+### Что было (аудит 11.12.2026)
+| Находка | Факт |
+|---|---|
+| P0-1 | `document_chunks`: 104 чанка с фамилиями студентов и 28 с шифрами (`М8О-307Б`, `М8О-307`, `М8О-407Б`); ИИ называл группу в ответе |
+| P0-2 | `materials.teacher` = ФИО студентов у 49 материалов (`Никулин С.П.`, `Чернышов Л.Н.`, `Оценка:`) |
+| P0-3 | `title` «ЛР4 6 Довженко», `filename` «ЛР4_6_Довженко.md», фамилия в `Content-Disposition` |
+| P0-4 | `GET /scraper/moderation` без авторизации отдавал `raw.githubusercontent.com/<user>/…` |
+| P0-5 | `/search/ai` без rate limit и без `max_length` (платный DeepSeek) |
+| P1-5 | `ai_assistant_instructions` в публичных схемах преподавателя |
+
+### Что сделано
+1. **Санитайзер** (`backend/app/services/privacy.py`, `scraper/scraper/privacy.py`): метка авторства
+   без обязательного `:`, префиксы комментариев/нумерации (`2 * `, `//`, `#`), шифр группы без года
+   (`М8О-307Б`), ФИО и инициалы вне строк преподавателя, «бюджет преподавателя» (ФИО на строке после
+   `Проверил:`), правило «строка = фамилия», очистка коротких строк-заголовков, `residual_pii()`.
+2. **Worker**: `residual_pii()` после очистки → при остатке строгий проход; если ПДн всё ещё есть —
+   `WARNING privacy_residual` и **чанки не пишутся** (`PRIVACY_RESIDUAL_NOTE`).
+3. **Автор** (`services/teacher_verify.py`): публикуется только при точном совпадении
+   «фамилия + имя + отчество» (инициалы — по буквам) и атрибутируемости записи (кафедра/отзывы/досье).
+   «Иванов Дмитрий Анатольевич» ≠ «Иванов Дмитрий Алексеевич» (баг «первых букв» поймали и закрыли).
+4. **Файлы**: `Content-Disposition` анонимного материала — `material_<id>.<ext>`; ключи объектов MinIO
+   переименованы (`CopySource`) — фамилия ушла и из URL.
+5. **Админка**: `require_admin` **fail-closed**; `require_admin` на всех `GET /scraper/*`.
+6. **Промпт ИИ**: правило 6 запрещает шифры групп, пол/курс и поимённые подписи; ключ кэша `ai_answer:v4`.
+7. **Бюджет DeepSeek**: `q` 2…500 символов; Redis-лимитер (10/час на cookie, 60/час на IP,
+   300/сутки, in-memory fallback) — проверка **до** кэша и до любых вызовов LLM; `429` + `Retry-After`.
+8. **Скрипт очистки** `app/seeds/sanitize_anonymous_materials.py`: сверка авторов, `title`/`filename`,
+   переименование объектов, обезличивание `content_text`, быстрый `--mask-chunks` (маскировка прямо в
+   `document_chunks` без пересчёта эмбеддингов) и `--index` (переиндексация через worker волнами по 3).
+
+### Результат (снимок 12:30, dbhub)
+| Проверка | До | После |
+|---|---|---|
+| `document_chunks` с `клименко|довженко|М<N>О-###` | 104 + 28 | **0** |
+| Публичные поля (`title`/`teacher`) с ПДн | 49 | **0** |
+| `filename`/`storage_key` с фамилией | 2 | **0** |
+| `teacher_id` у анонимных материалов | 6 (ошибочно) | **0** |
+| `ai_assistant_instructions` в `/teachers/{id}` | есть | **нет** |
+| `GET /scraper/moderation` без токена | 200 + GitHub-URL | **403** |
+| `/search/ai?q=` 600 симв. / 1 символ | 200 / 200 | **422 / 422** |
+| `/search/ai` при исчерпанном лимите | — | **429** + `Retry-After` |
+| `api.deepseek.com` в логах worker за переиндексацию | — | **0** |
+| `pytest tests -q` (scraper) | 225 | **231 passed** |
+| `tests.test_privacy` / `tests.test_security_p0` (backend) | 7 / — | **OK (13) / OK (9)** |
+
+### Фоновый процесс
+`python -m app.seeds.sanitize_anonymous_materials --apply --index --batch 3` запущен в `backend`
+и идёт волнами (лог `/tmp/reindex.log`). Переиндексация пересобирает эмбеддинги на CPU — это часы;
+ПДн из RAG уже удалены быстрым `--mask-chunks`, поэтому безопасность не зависит от её завершения.
+Мониторинг: `docker compose exec backend tail -f /tmp/reindex.log`, RAM — `docker stats --no-stream`.
+Остановить: `docker compose exec backend pkill -f sanitize_anonymous_materials`.
+
+
 ## 0.-3 Хотфикс worker: `NameError: _log_provider_once` и платный DeepSeek в фоне (2026-12-12)
 
 Применение: `docker compose restart backend worker` (код scraper не менялся). `.env` не тронут

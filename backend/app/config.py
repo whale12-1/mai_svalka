@@ -36,6 +36,13 @@ class Settings(BaseSettings):
     # Максимальный размер одного загружаемого файла, МБ.
     max_upload_mb: int = 50
 
+    # --- Лимиты платного ИИ-поиска (`/search/ai`) ---
+    # Аудит 11.12.2026 (P0-5): без лимитов платный DeepSeek можно было тратить
+    # неограниченно. Значения можно переопределить в `.env`.
+    ai_rate_per_token_hour: int = 10
+    ai_rate_per_ip_hour: int = 60
+    ai_rate_per_day: int = 300
+
     @property
     def cors_origin_list(self) -> list[str]:
         """`CORS_ORIGINS` как список без пустых элементов и хвостовых слэшей."""

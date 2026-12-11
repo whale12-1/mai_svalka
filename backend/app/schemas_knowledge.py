@@ -91,7 +91,8 @@ class TeacherDetailOut(TeacherBriefOut):
     bio_raw: str | None = None
     requirements_summary: str | None = None
     exam_tips: str | None = None
-    ai_assistant_instructions: str | None = None
+    # `ai_assistant_instructions` намеренно НЕ отдаётся: это внутренняя инструкция
+    # для промпта LLM (аудит 11.12.2026, P1-5). Поле осталось только в `TeacherUpdateIn`.
     profile_updated_at: datetime | None = None
     reviews: list[TeacherReviewOut] = Field(default_factory=list)
     materials: list[dict] = Field(default_factory=list)
@@ -332,7 +333,7 @@ class TeacherCardOut(BaseModel):
     strictness_score: float | None = None
     requirements_summary: str | None = None
     exam_tips: str | None = None
-    ai_assistant_instructions: str | None = None
+    # Без `ai_assistant_instructions`: внутренняя инструкция промпта не публикуется.
     reviews_count: int = 0
     reviews: list[TeacherReviewOut] = Field(default_factory=list)
     tabs: list[MaterialTabOut] = Field(default_factory=list)

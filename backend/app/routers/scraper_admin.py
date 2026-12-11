@@ -49,7 +49,7 @@ async def _load_item_with_source(
     return row[0], row[1]
 
 
-@router.get("/sources", response_model=list[SourceOut])
+@router.get("/sources", response_model=list[SourceOut], dependencies=[Depends(require_admin)])
 async def list_sources(
     is_active: bool | None = None,
     db: AsyncSession = Depends(get_db),
@@ -101,7 +101,7 @@ async def request_run(source_id: int, db: AsyncSession = Depends(get_db)):
     return {"queued": True, "source_id": source_id}
 
 
-@router.get("/runs", response_model=list[RunOut])
+@router.get("/runs", response_model=list[RunOut], dependencies=[Depends(require_admin)])
 async def list_runs(
     source_id: int | None = None,
     status: str | None = None,
@@ -116,7 +116,7 @@ async def list_runs(
     return list((await db.execute(stmt)).scalars().all())
 
 
-@router.get("/moderation", response_model=list[QueueItemOut])
+@router.get("/moderation", response_model=list[QueueItemOut], dependencies=[Depends(require_admin)])
 async def list_moderation(
     status: str = Query(default="pending"),
     source_type: str | None = Query(default=None, description="например, telegram"),
@@ -255,7 +255,7 @@ async def reject_item(
     return item
 
 
-@router.get("/health")
+@router.get("/health", dependencies=[Depends(require_admin)])
 async def scraper_health():
     """Прокси к /health сервиса scraper (короткий таймаут, не блокирует event loop)."""
     try:
