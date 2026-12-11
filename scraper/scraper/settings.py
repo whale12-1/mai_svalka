@@ -69,6 +69,8 @@ class Settings:
 
     max_file_mb: int
     max_ingest_per_run: int
+    # Сколько файлов `worker` может индексировать одновременно (защита от OOM).
+    max_processing_materials: int
     auto_approve_confidence: float
     # Официальные домены МАИ: для них порог авто-одобрения ниже (файл заведомо учебный).
     trusted_domains: tuple[str, ...]
@@ -240,6 +242,9 @@ def get_settings() -> Settings:
         delay_max=_float("SCRAPER_DELAY_MAX", 3.0),
         max_file_mb=_int("SCRAPER_MAX_FILE_MB", 25),
         max_ingest_per_run=_int("SCRAPER_MAX_INGEST_PER_RUN", 5),
+        # Не отправляем следующий файл, пока `worker` не разгребёт очередь: PDF
+        # реального пособия = 500–900 чанков и ~1 ГиБ RAM пика.
+        max_processing_materials=max(1, _int("SCRAPER_MAX_PROCESSING_MATERIALS", 3)),
         auto_approve_confidence=_float("SCRAPER_AUTO_APPROVE_CONFIDENCE", 0.75),
         trusted_domains=_list("SCRAPER_TRUSTED_DOMAINS", "mai.ru,institutes.mai.ru"),
         auto_approve_confidence_official=_float(

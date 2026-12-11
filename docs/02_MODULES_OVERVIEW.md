@@ -53,6 +53,9 @@
 | `adapters/universal.py` | универсальный адаптер + эвристики статей |
 | `adapters/mai_official.py` | структура МАИ: кафедры, преподаватели, степени |
 | `adapters/teacher_reviews.py` | config-driven CSS-адаптер отзывов |
+| `adapters/github_mai.py` | **Фаза 6**: студенческие архивы МАИ на GitHub (REST + `raw.githubusercontent.com`), фильтры мусора, PDF/DOCX → очищенный `.md`, `run_github_source()` |
+| `privacy.py` | **Фаза 6**: обезличивание студенческих материалов (ФИО/контакты/ники/ссылки/шифры групп, PDF/DOCX метаданные, номер института из шифра) |
+| `harvest.py` | **Фаза 6**: CLI `harvest-materials` — кафедры МАИ → mai904/strela → GitHub, бюджет 25 файлов на источник, lock `/tmp/overnight.lock` |
 | `ai/client.py` | GigaChat JSON-клиент: retry, таймаут, ремонт JSON, stub |
 | `ai/prompts.py` | промпты и стаб-ответы |
 | `ai/schemas.py` | Pydantic-валидация ответов LLM; маппинг типов в `materials.type` (`дз→homework`, `курсовая→coursework`); нормализация `nicknames`/`aliases`; **Фаза 5**: `normalize_subjects()` + `canonicalize_subjects()` (difflib 0.8 к справочнику `subjects`) |

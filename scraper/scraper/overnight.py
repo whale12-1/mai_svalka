@@ -111,6 +111,10 @@ def _profile_pass(
     scoped = replace(settings, profile_batch=batch, min_reviews_for_profile=min_reviews)
     total = 0
     stalls = 0
+    # Защита от «карусели»: `--only-missing-subjects` выбирает преподавателей с
+    # пустым `subjects_json`, а модель может так и не вернуть дисциплины — тогда тот
+    # же батч `teacher_id` приходил снова и снова (ночь 11.12.2026: 400 батчей).
+    seen: set[int] = set()
     remaining = repository.count_teachers_needing_profile(
         min_reviews, force=force, only_missing_subjects=only_missing_subjects
     )
@@ -119,6 +123,26 @@ def _profile_pass(
         return 0
 
     for index in range(1, MAX_BATCHES + 1):
+        try:
+            candidate_ids = set(
+                repository.teachers_needing_profile(
+                    min_reviews,
+                    limit=batch,
+                    force=force,
+                    only_missing_subjects=only_missing_subjects,
+                )
+            )
+        except Exception:  # noqa: BLE001 — сбой выборки не должен ломать ночь
+            logger.exception("Не удалось получить батч досье")
+            candidate_ids = set()
+
+        if candidate_ids and candidate_ids <= seen:
+            log(
+                f"{label}: батч {index} — те же {len(candidate_ids)} teacher_id, что уже "
+                f"обработаны ({len(seen)} всего) → выходим, чтобы не крутиться по кругу"
+            )
+            break
+
         try:
             done = profile_pending(
                 scoped,
@@ -130,6 +154,7 @@ def _profile_pass(
             logger.exception("Батч досье упал")
             log(f"{label}: батч {index} — ошибка {type(exc).__name__}: {exc}")
             done = 0
+        seen.update(candidate_ids)
 
         remaining = repository.count_teachers_needing_profile(
             min_reviews, force=force, only_missing_subjects=only_missing_subjects

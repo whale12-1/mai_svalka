@@ -424,3 +424,105 @@ docker compose exec scraper tail -f /tmp/overnight.log
 `SCRAPER_USER_AGENT`); `keep_trailing_slash: true` обязателен; `verify_ssl: false` —
 цепочка Минцифры; `ppc.php` — это ссылка на **расписание**, а не профиль сотрудника.
 
+## 11. Фаза 6: материалы МАИ и строгая анонимизация студентов
+
+### 11.1 Политика конфиденциальности (главное)
+
+| Источник | Что делаем с авторами |
+|---|---|
+| Официальные (`mai.ru`, `files.mai.ru`, `institutes.mai.ru`, `mai904.ru`, `strela.mai.ru`) | авторы-преподаватели и официальные ссылки **сохраняются** |
+| Студенческие (`github_mai`, любые открытые архивы) | **строгая анонимизация**: ФИО/инициалы, контакты, ники, ссылки на личные профили и репозитории, номера групп и студенческих билетов не попадают ни в публичные поля, ни в скачиваемый файл, ни в `document_chunks` |
+
+Ключи `config_json` источника:
+
+| Ключ | По умолчанию | Смысл |
+|---|---|---|
+| `anonymize_student_content` | `false` | включает строгий режим (обязателен для `github_mai`) |
+| `respect_robots` | `true` | `false` — только для доверенных публичных учебных разделов МАИ; краулер поднимает задержку до ≥ 2.0 с |
+| `skip_admin_documents` | `true` | пропуск приказов/положений/бланков/анкет/расписаний звонков на `mai.ru`/`files.mai.ru` |
+| `default_institute` | — | номер института 1–12 для привязки материалов источника к дереву |
+
+### 11.2 Модули
+
+| Файл | Роль |
+|---|---|
+| `scraper/scraper/privacy.py` | `sanitize_text` / `sanitize_title` / `sanitize_filename` / `extract_institute_number` / `has_useful_text` / `pdf_text` / `sanitize_pdf_bytes` / `docx_text` / `sanitize_docx_bytes` / `neutral_description` |
+| `backend/app/services/privacy.py` | тот же санитайзер для `worker` + `ANONYMOUS_TAG`, `public_tags`, `contains_pii` |
+| `backend/app/worker.py` | при теге `anonymous-source` текст чистится **до** нарезки и записи чанков; `teacher` из LLM-метаданных не берётся |
+| `backend/app/routers/ingest.py` | поле `is_anonymous_source` → тег + описание без URL |
+| `backend/app/ai_service.py` | правило 6 промпта: ПДн студентов не раскрывать никогда |
+
+Что именно вырезается (`[скрыто]`): строки `Выполнил(а)/Студент(ка)/Автор работы/Исполнитель`,
+`Группа:`, `Студенческий билет`, email, телефоны, `@ник`, `t.me`, `vk.com`, `github.com/<user>`,
+`gitlab.com`, `habr.com/users`, шифры групп (`М8О-211Б-23`), ник владельца репозитория и название репы.
+**Не** вырезаются строки `Проверил(а)/Преподаватель/Научный руководитель/Рецензент`.
+
+### 11.3 Адаптер `github_mai`
+
+```yaml
+- name: "GitHub — студенческие учебные архивы МАИ (анонимизация)"
+  base_url: "https://github.com/"
+  source_type: edu_archive
+  adapter_name: github_mai
+  allowed_domains: ["github.com", "raw.githubusercontent.com", "api.github.com"]
+  config_json:
+    anonymize_student_content: true
+    seed_repos: ["vitosotdihaet/mai-labs", "vitosotdihaet/mai-oop-labs", "tutkarma/mai_study",
+                 "gosha20777/MAI", "mr8bit/ml_lecture"]
+    search_repositories: true      # автопоиск по «МАИ лабораторные», «М8О», «mai-labs»…
+    min_repo_size_kb: 30           # отсев пустышек и форков
+    min_file_kb: 1.5
+    max_file_mb: 20
+    max_files_per_repo: 40
+```
+
+Порядок работы: `/repos/{o}/{r}` → `/git/trees/{branch}?recursive=1` → отбор `.pdf/.docx/.md/.txt`
+(1.5 КБ–20 МБ, без `node_modules`/`.github`/тестов/логов/LICENSE/README) → скачивание с
+`raw.githubusercontent.com` (лимит API не тратится) → `privacy` (институт из шифра группы,
+очистка заголовка/имени файла/текста) → классификация GigaChat → очередь → ингест
+с `is_anonymous_source=True`.
+
+* PDF/DOCX не отдаются как бинарники: в образе `scraper` нет PyMuPDF, поэтому из них собирается
+  очищенный `.md` (метаданные DOCX/PDF при этом не важны — бинарник не сохраняется).
+* Скан без текстового слоя или пустышка (< 300 символов) → `skipped_empty_or_scan_pdf`.
+* Без `GITHUB_TOKEN` — 60 запросов/час: при исчерпании запрос пропускается (не ждём час);
+  токен задаётся в `.env` (`GITHUB_TOKEN=`).
+
+### 11.4 Защита `worker` от OOM и CLI `harvest-materials`
+
+```bash
+docker compose exec -d scraper sh -c "python -u -m scraper harvest-materials > /tmp/harvest_materials.log 2>&1"
+docker compose exec scraper tail -f /tmp/harvest_materials.log
+# точечно и без GitHub:
+docker compose exec scraper python -m scraper harvest-materials --skip-github --ingest-budget 5
+```
+
+* порядок: кафедры МАИ (`files.mai.ru` + `institutes.mai.ru`) → `mai904.ru`/`strela.mai.ru` → `github_mai`;
+* бюджет **25** файлов на источник (`--ingest-budget`);
+* перед каждым файлом и между источниками — `wait_for_worker_slot()`: пока
+  `materials.status='processing'` ≥ `SCRAPER_MAX_PROCESSING_MATERIALS` (деф. 3), пауза 7 с
+  (максимум 15 минут на файл);
+* общий lock `/tmp/overnight.lock` с ночным прогоном (планировщик тики пропускает).
+
+### 11.5 Привязка к дереву и преподавателям
+
+* `institute_id` = номер от ИИ → кафедра предмета → `config_json.default_institute` источника;
+* `subject_id` — только точное каноническое название из `subjects` (иначе пусто, материал
+  остаётся в институте);
+* `teacher` для студенческих файлов берётся **только** из строки `Проверил/Преподаватель`, и
+  backend линкует `teacher_id` лишь при совпадении со справочником `teachers`
+  (студент в справочник не попадает никогда);
+* для официальных пособий автопривязка по авторам работает как раньше
+  (`resolve_material_links` → `split_authors` + инициалы).
+
+### 11.6 Троублшутинг Фазы 6
+
+| Симптом | Что смотреть |
+|---|---|
+| материал из GitHub не появился | `skipped_empty_or_scan_pdf` / `skipped_duplicate` / `skipped_tiny_file` в логе прогона |
+| `GitHub API: лимит исчерпан` | задать `GITHUB_TOKEN` (60 → 5000 запросов/час) |
+| материалы висят в `processing` | `docker compose logs worker --tail 50`; `SELECT count(*) FROM materials WHERE status='processing'` |
+| в чанках остались ФИО | `docker compose logs worker | grep обезличен`; тег `anonymous-source` должен быть в `materials.tags` |
+| `skipped_duplicate` на всех файлах | дедуп по sha256 контента — так и должно быть при повторном прогоне |
+
+

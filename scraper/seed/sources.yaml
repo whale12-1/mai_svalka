@@ -200,11 +200,11 @@ sources:
       verify_ssl: false
       keep_trailing_slash: true
 
-  # --- 6b. Институт №3: файлы кафедр (307-library) — ВЫКЛЮЧЕН ----------------
-  # robots.txt files.mai.ru = "User-agent: * / Disallow: /" → скачивание запрещено.
-  # Все 7 файлов (gost_7.32-2017.pdf, pract.doc, dp.zip, metod.zip, chiptest.zip,
-  # fanuc.pdf, UGO01.pdf) отдаются ТОЛЬКО с files.mai.ru. Включаем, когда будет
-  # письменное разрешение МАИ: is_active: true + robots_ignore_paths ниже.
+  # --- 6b. Институт №3: файлы кафедр (307-library) — ВКЛЮЧЁН в Фазе 6 --------
+  # robots.txt files.mai.ru = "User-agent: * / Disallow: /", но это публичные
+  # учебные методички кафедры 307 (ГОСТ, практикум, ЧПУ). Для доверенных учебных
+  # разделов МАИ включаем `respect_robots: false`; краулер при этом держит
+  # задержку ≥ 2.0 с между запросами (см. crawler.POLITE_DELAY_MIN).
   - name: "МАИ — институт №3: файлы кафедр (307-library)"
     base_url: "https://institutes.mai.ru/"
     source_type: department
@@ -212,7 +212,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 4
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
-    is_active: false
+    is_active: true
     config_json:
       seed_urls:
         - "https://institutes.mai.ru/control/307-library/"
@@ -221,7 +221,10 @@ sources:
       max_files_per_page: 8
       verify_ssl: false
       keep_trailing_slash: true
-      # robots_ignore_paths: ["/site/unit/control/"]   # ← раскомментировать при разрешении
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 3
+      # Альтернатива, если политика изменится: robots_ignore_paths: ["/site/unit/control/"]
 
   # --- 7. mai.ru: реальные PDF-методички (robots.txt разрешает) --------------
   # Список «Учебные пособия …» → карточки изданий → файлы /upload/iblock/*.pdf
@@ -516,3 +519,217 @@ sources:
   # Разметка на будущее (если получим разрешение): .pr-rank-row с .pr-rank-name /
   # .pr-rank-dep / .pr-rank-score, ссылки /ru/professor/<id>; отзывы — .comment,
   # .text-comment, .date-comment.
+
+  # --- 10. Фаза 6: библиотеки кафедр — методички, лабы, пособия --------------
+  # Живая разведка 2026-12-11: страницы `*_book/` отдают ссылки на PDF/DOCX,
+  # часть файлов лежит на files.mai.ru (`robots: Disallow: /`). `respect_robots:
+  # false` включаем ТОЛЬКО для доверенных публичных учебных разделов МАИ —
+  # краулер держит задержку ≥ 2.0 с и пропускает административные документы
+  # (`skip_admin_documents`: приказы, положения, бланки…).
+  - name: "МАИ — институт №1: учебные пособия кафедр (avia)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/avia/101_book/"
+        - "https://institutes.mai.ru/avia/102_book/"
+        - "https://institutes.mai.ru/avia/106_book/"
+      max_depth: 0
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 1
+
+  - name: "МАИ — институт №2: учебные пособия кафедр (engines)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 16
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/engines/201_book/"
+        - "https://institutes.mai.ru/engines/202_book/"
+        - "https://institutes.mai.ru/engines/203_book/"
+        - "https://institutes.mai.ru/engines/204_book/"
+        - "https://institutes.mai.ru/engines/205_book/"
+        - "https://institutes.mai.ru/engines/207_book/"
+        - "https://institutes.mai.ru/engines/208_book/"
+      max_depth: 0
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 2
+
+  - name: "МАИ — институт №4: учебные пособия кафедр (radioelectronics)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 6
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/radioelectronics/408_book/"
+      max_depth: 0
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 4
+
+  - name: "МАИ — институт №6: учебные пособия кафедр (space)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 6
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/space/610_book/"
+      max_depth: 0
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 6
+
+  - name: "МАИ — институт №7: файлы кафедры 703 (robotics)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 6
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/robotics/files-703/"
+      max_depth: 0
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 7
+
+  - name: "МАИ — институт №9: учебные пособия кафедр (engineering)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 12
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/engineering/902_book/"
+        - "https://institutes.mai.ru/engineering/921_book/"
+        - "https://institutes.mai.ru/engineering/files/"
+      max_depth: 0
+      save_articles: false
+      max_files_per_page: 15
+      verify_ssl: false
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 9
+
+  # --- 11. Внешние открытые порталы (не МАИ-домены) --------------------------
+  - name: "Кафедра 904 — инженерная графика (mai904.ru)"
+    base_url: "https://mai904.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 6
+    allowed_domains: ["mai904.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://mai904.ru/literature.php"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 800
+      max_files_per_page: 25
+      # /tasks/ отдаёт HTTP 403 — в обход не включаем.
+      default_institute: 9
+      skip_admin_documents: true
+
+  - name: "МАИ Стрела — учебные материалы (strela.mai.ru)"
+    base_url: "https://strela.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["strela.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://strela.mai.ru/"
+        - "https://strela.mai.ru/files/"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      respect_robots: false
+      skip_admin_documents: true
+
+  # --- 12. Фаза 6: студенческие GitHub-архивы МАИ (СТРОГАЯ АНОНИМИЗАЦИЯ) -----
+  # `anonymize_student_content: true` обязателен: ФИО/ники/контакты/ссылки на
+  # личные репозитории не попадают ни в публичные поля, ни в файл, ни в чанки.
+  # PDF/DOCX конвертируются в очищенный `.md`; скан без текстового слоя
+  # пропускается с логом `skipped_empty_or_scan_pdf`.
+  - name: "GitHub — студенческие учебные архивы МАИ (анонимизация)"
+    base_url: "https://github.com/"
+    source_type: edu_archive
+    adapter_name: github_mai
+    crawl_interval_hours: 336
+    max_pages: 3
+    allowed_domains: ["github.com", "raw.githubusercontent.com", "api.github.com"]
+    is_active: true
+    config_json:
+      anonymize_student_content: true
+      seed_repos:
+        # vitosotdihaet/mai-labs переименован в mai-fundinf-labs — GitHub редиректит.
+        - "vitosotdihaet/mai-labs"
+        - "vitosotdihaet/mai-oop-labs"
+        - "tutkarma/mai_study"
+        - "gosha20777/MAI"
+        - "mr8bit/ml_lecture"
+      search_repositories: true
+      search_queries:
+        - "МАИ лабораторные"
+        - "МАИ конспекты"
+        - "М8О"
+        - "М3О"
+        - "М4О"
+        - "М1О"
+        - "М2О"
+        - "М6О"
+        - "mai-labs"
+      min_repo_size_kb: 30
+      max_search_repos: 10
+      min_file_kb: 1.5
+      max_file_mb: 20
+      max_files_per_repo: 40

@@ -328,6 +328,18 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_harvest_materials(args: argparse.Namespace) -> int:
+    """Массовый сбор учебных материалов: кафедры МАИ, mai904, strela, GitHub."""
+    from .harvest import run_harvest
+
+    return run_harvest(
+        get_settings(),
+        max_pages=int(getattr(args, "max_pages", 0) or 0),
+        ingest_budget=int(getattr(args, "ingest_budget", 25) or 25),
+        skip_github=bool(getattr(args, "skip_github", False)),
+    )
+
+
 def cmd_scheduler(_args: argparse.Namespace) -> int:
     from .scheduler import run_forever
 
@@ -470,6 +482,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-profile", action="store_true", help="только обход сайтов (без досье)"
     )
     p_night.set_defaults(func=cmd_overnight)
+
+    p_harvest = sub.add_parser(
+        "harvest-materials",
+        help="массовый сбор учебных материалов (кафедры МАИ, mai904, strela, GitHub)",
+    )
+    p_harvest.add_argument(
+        "--max-pages",
+        type=int,
+        default=0,
+        help="переопределить max_pages источников (0 — как в seed)",
+    )
+    p_harvest.add_argument(
+        "--ingest-budget",
+        type=int,
+        default=25,
+        help="сколько файлов заливать за прогон одного источника (по умолчанию 25)",
+    )
+    p_harvest.add_argument(
+        "--skip-github",
+        action="store_true",
+        help="не трогать студенческие GitHub-архивы",
+    )
+    p_harvest.set_defaults(func=cmd_harvest_materials)
 
     p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")
     p_self.add_argument("--port", type=int, default=8123)

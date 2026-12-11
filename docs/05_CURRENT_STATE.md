@@ -1,5 +1,93 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-2 Фаза 6 — материалы МАИ, `files.mai.ru`, GitHub-архивы и анонимизация студентов (2026-12-11)
+
+Миграций **нет**: признак студенческого источника — тег `anonymous-source` в `materials.tags`
+(поэтому `worker` понимает, что текст надо чистить перед записью чанков).
+Применение: `docker compose restart backend`, `restart worker`, `restart scraper`
+(`up -d scraper` не перезапускает уже работающий контейнер, а планировщику нужен новый код).
+Образы **не пересобирались**, том `hf_cache` не трогался, `.env` не изменялся
+(в `.env.example` добавлены `SCRAPER_MAX_PROCESSING_MATERIALS=3` и комментарий к `GITHUB_TOKEN`).
+
+### Политика анонимизации студенческих материалов (обязательна)
+
+| Что | Как |
+|---|---|
+| Публичные поля (`title`, `description`, `teacher`, `material_files.filename`) | без ФИО/инициалов студента, без ников, без `github.com/<user>`, без шифра группы (`М8О-211Б-23` → `[скрыто]`); описание — «Открытый студенческий архив МАИ» |
+| Содержимое файла | PDF/DOCX из GitHub **не сохраняются как бинарники**: из них собирается очищенный `.md`; скан без текстового слоя (< 300 симв.) → `skipped_empty_or_scan_pdf` |
+| `document_chunks` | `worker` повторно чистит текст (`backend/app/services/privacy.py`) до нарезки и записи |
+| Ответы ИИ | правило 6 системного промпта: ПДн студентов не раскрывать, по ФИО — только преподаватели и авторы официальных пособий |
+| Что сохраняется | строки `Проверил/Преподаватель/Рецензент`; авторы официальных пособий МАИ и официальные ссылки |
+| Внутренние данные | исходный URL и sha256 — только в `scraped_items_queue` (админ-API), в публичный API не попадают |
+
+Служебный тег `anonymous-source` не отдаётся в API (`public_tags()`), а фронтенд `materials.tags`
+вообще не рендерит (`MaterialCard`/`MaterialPage`) — маркер остаётся чисто внутренним.
+
+### Что сделано
+1. **Слой конфиденциальности**: `scraper/scraper/privacy.py` (санитайзер текста/заголовка/имени файла,
+   номер института из шифра группы, `pdf_text`/`sanitize_pdf_bytes` через `pypdf`,
+   `docx_text`/`sanitize_docx_bytes` на stdlib) и `backend/app/services/privacy.py` (то же для `worker`).
+2. **`robots` точечно**: `config_json.respect_robots: false` только для доверенных публичных учебных
+   разделов МАИ + задержка ≥ 2.0 с; «анти-мусор» (`skip_admin_documents`) отсекает приказы,
+   положения, бланки, анкеты, расписания звонков, конкурсы ППС на `mai.ru`/`files.mai.ru`.
+3. **Источник 59 включён** (`307-library`), добавлено **9 источников**: И1 `avia` (101/102/106_book),
+   И2 `engines` (201…208_book), И4 `radioelectronics` (408_book), И6 `space` (610_book),
+   И7 `robotics` (files-703), И9 `engineering` (902/921_book + files/), `mai904.ru/literature.php`,
+   `strela.mai.ru`, `github_mai`.
+4. **Адаптер `github_mai`**: GitHub REST + `raw.githubusercontent.com`, 5 seed-реп + автопоиск,
+   фильтры мусора, конвертация в очищенный `.md`, `is_anonymous_source=True`, `source_url=""`.
+5. **Защита RAM**: `wait_for_worker_slot()` (пока `processing` ≥ `SCRAPER_MAX_PROCESSING_MATERIALS`,
+   пауза 7 с, таймаут 15 мин) перед каждым файлом и между источниками.
+6. **CLI `harvest-materials`**: кафедры МАИ → mai904/strela → GitHub, бюджет 25 файлов на источник,
+   lock `/tmp/overnight.lock`, лог `/tmp/harvest_materials.log`.
+7. **Ночной оркестратор**: защита от «карусели» — если очередной батч `--only-missing-subjects`
+   приносит те же `teacher_id`, прогон выходит с записью в лог (ночь 11.12.2026 крутила 400 батчей).
+
+### Живая разведка источников (2026-12-11)
+
+| URL | HTTP | Ссылок на файлы |
+|---|---|---|
+| `institutes.mai.ru/control/307-library/` | 200 | 7 |
+| `institutes.mai.ru/engineering/files/` | 200 | 11 |
+| `institutes.mai.ru/engineering/902_book/` | 200 | 14 |
+| `institutes.mai.ru/engines/207_book/` | 200 | 0 (подстраницы) |
+| `mai904.ru/literature.php` | 200 | **106** |
+| `mai904.ru/tasks/` | 403 | — (не подключён) |
+| `strela.mai.ru/` | 200 | 0 на главной (обход со `max_depth: 1`) |
+
+Дополнительно найдены живые `*_book`-страницы: И1 `avia/101_book,102_book,106_book`,
+И2 `engines/201…208_book`, И3 `control/305_books,307-library`, И4 `radioelectronics/408_book`,
+И6 `space/610_book`, И7 `robotics/files-703`, И9 `engineering/902_book,921_book,files`.
+И5/И8/И10/И11/И12 страниц с файлами не публикуют.
+
+### Проектные проверки Фазы 6
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **221 passed in 16.77s** (было 189; +11 `test_privacy`, +10 `test_github_mai`, +1 `test_robots_files`) |
+| `python -m tests.test_privacy` (backend) | **ИТОГ: OK (7 проверок)**, torch не тянется |
+| `python -m scraper run --source 154` (GitHub) | `status=ok`, файлов 8, создано 5, пропущено 3 (дедуп) |
+| `python -m scraper run --source 151` (И9 `engineering`) | `respect_robots=false, задержка 2.0–3.0 c`, файлы скачиваются с `files.mai.ru` |
+| Аудит ПДн в `document_chunks` (материалы 20–23 из GitHub) | `pii_hits = 0` (regex по `github`, `vk.com`, `t.me`, `@ник`, `М[0-9]О`, «студенческий билет», «выполнил») |
+| Поля живых GitHub-материалов | `description` = «Открытый студенческий архив МАИ», `tags = {scraper, anonymous-source}`, `teacher = «Никулин С.П.»` (реальный преподаватель, `teacher_id=1607`), `institute_id = 8` (из `М8О`), имена файлов нейтральные (`Учебный_материал_N.md`) |
+| `worker` | индексирует последовательно (в очереди ≤ 3 файла), чанки пишутся (46/64/24/24) |
+| Библиотека после мини-прогонов | **38 → 52 материалов** (51 `ready`), из них **13** — `anonymous-source` (GitHub); материалы появились в И1/И8/И9 (фон `harvest-materials` продолжает заливку) |
+| `document_chunks` с меткой `[скрыто]` | **8 чанков** — обезличивание дошло до RAG-хранилища |
+| `harvest-materials` (фоновый) | старт `09:58:29`: 14 источников, бюджет ингеста 25, `Traceback` = **0**; планировщик в это время пишет `overnight job active (pid=14), skipping tick` |
+
+### Известные ограничения Фазы 6
+1. **`GITHUB_TOKEN` не задан** → 60 запросов/час; при исчерпании адаптер пропускает запрос
+   (не ждёт час), поэтому за один прогон берётся 1–2 репозитория. С токеном — 5000/час.
+2. **`subject_id` у студенческих файлов часто пуст**: дисциплина из конспекта редко совпадает
+   с каноническим справочником `subjects`; материал остаётся привязанным к институту.
+3. **`mai904.ru/tasks/` = 403**, `studfile.net`/`studizba.com` не подключались (Cloudflare/таймаут
+   из контейнера) — в источники не добавлены осознанно.
+4. **`files.mai.ru`**: robots по-прежнему `Disallow: /`; обходим только разделы МАИ, где методички
+   открыто опубликованы, с задержкой ≥ 2 с и фильтром административных документов.
+5. **PDF из GitHub** не отдаются как PDF (нет PyMuPDF в `scraper`): пользователь получает `.md`
+   с очищенным текстом. Для оригинального PDF нужна пересборка образа с PyMuPDF.
+
+
 Дата снимка: **2026-12-11** (ветка `feature/scraper`, коммиты не делались).
 
 ## 0.-1 Фаза 5 — предметы в досье, все 12 институтов, ночной автономный сбор (2026-12-11)

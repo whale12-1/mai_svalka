@@ -1,5 +1,50 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-11 — Фаза 6: массовый сбор материалов МАИ + строгая анонимизация студентов
+
+Ветка: `feature/scraper`. Миграций **нет** (признак студенческого источника — тег
+`anonymous-source` в `materials.tags`). `docker compose restart backend`, `restart worker`,
+`restart scraper`; образы не пересобирались, том `hf_cache` не трогался, `.env` не изменялся
+(в `.env.example` добавлены `SCRAPER_MAX_PROCESSING_MATERIALS=3` и комментарий к `GITHUB_TOKEN`).
+
+### 1. Слой конфиденциальности (обязателен ДО сбора)
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/privacy.py` | **новый**: `sanitize_text` (строки `Выполнил/Студент/Автор работы/Группа/Студенческий билет` → `[скрыто]`, при этом `Проверил/Преподаватель/Руководитель` сохраняются; email, телефоны, `@ник`, `t.me`, `vk.com`, `github.com/<user>`, `gitlab`, `habr.com/users`, шифры групп, `owner_login`, `repo_name`), `sanitize_title`, `sanitize_filename` (`ЛР2_Сидоров_АВ_М3О-205Б-24.pdf` → `Лабораторная_работа_2.pdf`), `extract_institute_number` (`М3О` → 3), `has_useful_text` (порог **300** симв.), `pdf_text`/`sanitize_pdf_bytes` (pypdf: обнуление `Author/Creator/Producer/Title`), `docx_text`/`sanitize_docx_bytes` (stdlib: пересборка `docProps/core.xml`), `neutral_description()` = «Открытый студенческий архив МАИ», `is_anonymous_source()` |
+| `backend/app/services/privacy.py` | **новый**: тот же санитайзер для `worker` + `ANONYMOUS_TAG = "anonymous-source"`, `public_tags()` (служебный тег не попадает в API), `is_anonymous_material()`, `contains_pii()` |
+| `backend/app/worker.py` | `_material_tags()` + `anonymous` в `_index_text`: текст студенческого материала очищается **до** нарезки и записи `document_chunks`; `ai_teacher` для анонимных = `""` (модель не должна привязать студента) |
+| `backend/app/ai_service.py` | правило 6 системного промпта: не раскрывать ФИО/контакты/Telegram/VK/GitHub/группы студентов, по ФИО — только преподаватели и авторы официальных пособий; в промпте извлечения метаданных `teacher` запрещено брать со студента-автора |
+| `backend/app/routers/ingest.py` | новое поле формы `is_anonymous_source`; при `1` → тег `anonymous-source` + описание без URL (`Открытый студенческий архив МАИ`) |
+| `backend/app/routers/materials.py`, `routers/search.py` | `tags` в ответах API фильтруются через `public_tags()` |
+| `scraper/tests/test_privacy.py` | **новый**: 11 тестов (строки авторства/преподавателя, контакты, `owner_login`, имена файлов, PDF-метаданные, DOCX) |
+| `backend/tests/test_privacy.py` | **новый**: 7 проверок (`python -m tests.test_privacy`), без torch |
+
+### 2. `robots`, «анти-мусор» и новые источники
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/crawler.py` | `config_json.respect_robots` (деф. `true`): при `false` robots не читается, задержка поднимается до **≥ 2.0 с** (`POLITE_DELAY_MIN/MAX`); `is_admin_document()` — пропуск приказов/положений/бланков/анкет/расписаний звонков на `mai.ru`/`files.mai.ru` (`skip_admin_documents`); `default_institute` источника → `institute_id` материала; анонимизация названия/имени файла/описания при `anonymize_student_content` |
+| `scraper/seed/sources.yaml` | источник **59 включён** (`307-library`, `respect_robots: false`); **+9 источников**: И1 `avia` (101/102/106_book), И2 `engines` (201…208_book), И4 `radioelectronics` (408_book), И6 `space` (610_book), И7 `robotics` (files-703), И9 `engineering` (902/921_book + files/), `mai904.ru/literature.php` (И9), `strela.mai.ru`, `github_mai` (`anonymize_student_content: true`) |
+
+### 3. Адаптер `github_mai`
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/github_mai.py` | **новый**: GitHub REST (`/repos`, `/git/trees?recursive=1`, `/search/repositories`), скачивание через `raw.githubusercontent.com` (лимит API не тратится), `GITHUB_TOKEN` из env, пауза при `X-RateLimit-Remaining < 5`; фильтры мусора (`node_modules`, `.github`, тесты, логи, LICENSE/README, 1.5 КБ…20 МБ); 5 seed-реп + автопоиск по `МАИ лабораторные/М8О/М3О/…`; PDF/DOCX → очищенный `.md`; скан без текста → `skipped_empty_or_scan_pdf`; публичный заголовок от GigaChat, описание — нейтральное, `source_url = ""`, `is_anonymous_source=True` |
+| `scraper/scraper/adapters/__init__.py` | регистрация `github_mai` в `ADAPTER_REGISTRY` |
+| `scraper/scraper/crawler.py` | `run_source()` делегирует `github_mai` в `run_github_source` (HTML-обход не запускается) |
+| `scraper/tests/test_github_mai.py` | **новый**: 10 тестов (нормализация реп, фильтры путей/размеров, `teacher_from_text`, сбор реп без форков, полный проход файла: ник/ссылка/ФИО/группа отсутствуют в заголовке, имени файла и содержимом, преподаватель сохранён, `institute_id`/`subject_id` заполнены; скан пропускается) |
+
+### 4. Привязка к дереву, бюджет `worker` и CLI `harvest-materials`
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/pipeline/materials.py` | `wait_for_worker_slot()` (пауза 7 с, пока `materials.status='processing'` ≥ `SCRAPER_MAX_PROCESSING_MATERIALS`), `ingest_file(..., is_anonymous_source=)` |
+| `scraper/scraper/repository.py` | `count_processing_materials()` |
+| `scraper/scraper/settings.py` | `max_processing_materials` (`SCRAPER_MAX_PROCESSING_MATERIALS`, деф. 3) |
+| `scraper/scraper/harvest.py` | **новый**: `harvest-materials` — кафедры МАИ → `mai904`/`strela` → `github_mai`, бюджет **25** файлов на источник, `try/except` на источник, контроль очереди `worker`, лог `/tmp/harvest_materials.log`, общий lock `/tmp/overnight.lock` |
+| `scraper/scraper/__main__.py` | команда `harvest-materials` (`--max-pages`, `--ingest-budget`, `--skip-github`) |
+| `scraper/scraper/overnight.py` | защита от «карусели»: повторный батч тех же `teacher_id` в `--only-missing-subjects` → выход с логом (ночь 11.12.2026 крутила 400 батчей) |
+| `.env.example` | `SCRAPER_MAX_PROCESSING_MATERIALS=3`, комментарий к `GITHUB_TOKEN` |
+
+
 ## 2026-12-11 — Фаза 5: предметы в досье, все 12 институтов МАИ, ночной автономный сбор на бесплатном GigaChat
 
 Ветка: `feature/scraper`. Миграций **нет** (`teachers.subjects_json` существует с `3e56f369acad`).

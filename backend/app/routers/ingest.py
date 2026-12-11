@@ -3,14 +3,27 @@
 Не публикуется наружу: доступен только из docker-сети и защищён X-Ingest-Token.
 Переиспользует единый пайплайн MinIO + БД + Celery (OCR/RAG).
 """
+import re
+
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..deps import require_ingest_token
 from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
+from ..services.privacy import ANONYMOUS_TAG
 
 router = APIRouter(prefix="/internal", tags=["internal"])
+
+#: Ссылка в описании (`Автоматически собрано: https://…`) — для студенческих
+#: архивов её быть не должно: ник и URL личного репозитория не раскрываем.
+_URL_IN_TEXT_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+
+
+def _neutral_description(description: str) -> str:
+    """Описание студенческого материала без URL (иначе — нейтральная метка)."""
+    cleaned = _URL_IN_TEXT_RE.sub("", description or "").strip(" .;,-–—")
+    return cleaned or "Открытый студенческий архив МАИ"
 
 
 @router.post("/ingest/material", dependencies=[Depends(require_ingest_token)])
@@ -27,13 +40,19 @@ async def ingest_material(
     institute_id: int | None = Form(None),
     subject_id: int | None = Form(None),
     teacher_id: int | None = Form(None),
+    is_anonymous_source: int = Form(0),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
     """Принимает найденный парсером файл и запускает стандартную обработку.
 
     Возвращает `duplicate=true` + `material_id`, если файл уже есть в библиотеке.
+
+    `is_anonymous_source=1` — материал из студенческого архива: ставится служебный
+    тег `anonymous-source` (worker чистит текст до записи чанков), а URL источника
+    в описание не попадает.
     """
+    anonymous = bool(is_anonymous_source)
     data = await file.read()
     sha256, md5 = compute_hashes(data)
 
@@ -51,6 +70,9 @@ async def ingest_material(
     tag_list = ["scraper"]
     if source_url:
         tag_list.append("auto-collected")
+    if anonymous:
+        tag_list.append(ANONYMOUS_TAG)
+        description = _neutral_description(description)
 
     saved = await create_material_record(
         db,
@@ -74,5 +96,6 @@ async def ingest_material(
         "duplicate": False,
         "files_saved": saved.files_saved,
         "sha256": sha256,
-        "source_url": source_url,
+        "source_url": "" if anonymous else source_url,
     }
+

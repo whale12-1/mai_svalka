@@ -1,0 +1,433 @@
+"""Обезличивание студенческих учебных материалов МАИ (Фаза 6).
+
+Жёсткое разделение источников:
+
+* **Официальные** (`mai.ru`, `files.mai.ru`, `institutes.mai.ru`, `mai904.ru`,
+  `strela.mai.ru`) — авторы-преподаватели и официальные ссылки сохраняются;
+* **Студенческие** (`github_mai` и открытые архивы) — включается строгий режим:
+  ни ФИО/инициалов студента, ни контактов, ни ников, ни ссылок на личные
+  репозитории/профили не должно попасть ни в публичные поля материала, ни в файл,
+  ни в чанки RAG.
+
+Модуль намеренно лёгкий: только стандартная библиотека + `pypdf` (он уже есть в
+образе `scraper`). Никаких `torch`/`transformers` — см. `tests/test_no_ml_imports.py`.
+"""
+from __future__ import annotations
+
+import io
+import re
+import zipfile
+from typing import Any
+from xml.etree import ElementTree as ET
+
+REDACTED = "[скрыто]"
+
+#: Нейтральное публичное описание материала из студенческого источника.
+NEUTRAL_STUDENT_DESCRIPTION = "Открытый студенческий архив МАИ"
+
+#: Минимум полезного текста после очистки: сканы без текстового слоя и пустышки
+#: в библиотеку не попадают (лог `skipped_empty_or_scan_pdf`).
+MIN_USEFUL_TEXT_CHARS = 300
+
+#: Флаг источника: включать строгую анонимизацию.
+ANONYMIZE_FLAG = "anonymize_student_content"
+
+# --- Шифры учебных групп: «М8О-211Б-23», «М3О 304Б 22» → номер института ---------
+
+# Слева допускаем `_`, `/`, `-` (имена файлов вида `ЛР3_М8О-211Б-23.pdf`), но не буквы/цифры.
+_GROUP_RE = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z0-9])[МM]\s*(\d{1,2})\s*[ОOо0](?![\d])"
+)
+_GROUP_FULL_RE = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z0-9])[МM]\s*\d{1,2}\s*[ОOо0]\s*[-–—]?\s*\d{2,3}\s*[А-ЯЁA-Zа-яё]?"
+    r"\s*[-–—]?\s*\d{2}(?![\d])"
+)
+
+
+def extract_institute_number(*values: str | None) -> int | None:
+    """Номер института МАИ из шифра группы (`М3О` → 3, `М8О` → 8)."""
+    for value in values:
+        if not value:
+            continue
+        for match in _GROUP_RE.finditer(str(value)):
+            number = int(match.group(1))
+            if 1 <= number <= 12:
+                return number
+    return None
+
+
+# --- Шаблоны персональных данных ------------------------------------------------
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+7|8)[\s\-().]*\d{3}[\s\-().]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)"
+)
+_TELEGRAM_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/[A-Za-z0-9_+\-]+", re.IGNORECASE
+)
+_NICK_RE = re.compile(r"(?<![\w@])@[A-Za-z0-9_]{4,32}\b")
+_SOCIAL_RE = re.compile(
+    r"(?:https?://)?(?:www\.|m\.)?(?:vk\.com|vk\.ru|ok\.ru|instagram\.com|youtube\.com/"
+    r"(@|channel/|user/)|youtu\.be|tiktok\.com|facebook\.com)/[^\s)\]\"'<>]*",
+    re.IGNORECASE,
+)
+_GIT_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)"
+    r"/[^\s)\]\"'<>]*",
+    re.IGNORECASE,
+)
+_RAW_GIT_RE = re.compile(
+    r"(?:https?://)?(?:raw\.githubusercontent\.com|codeload\.github\.com)"
+    r"/[^\s)\]\"'<>]*",
+    re.IGNORECASE,
+)
+_HABR_RE = re.compile(r"(?:https?://)?(?:www\.)?habr\.com/users/[^\s)\]\"'<>]*", re.IGNORECASE)
+_ANY_URL_RE = re.compile(r"(?:https?://|www\.)[^\s)\]\"'<>]+", re.IGNORECASE)
+# Строки авторства СТУДЕНТА — заменяются целиком.
+_STUDENT_LINE_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"(?:работу\s+)?выполнил(?:а|и)?"
+    r"|студент(?:ка|ки|ы)?"
+    r"|автор(?:ы)?(?:\s+работы)?"
+    r"|исполнитель"
+    r"|ст\.?\s*группы"
+    r"|группа"
+    r"|учебная\s+группа"
+    r"|студенческий\s+билет"
+    r"|номер\s+студенческого\s+билета"
+    r"|№\s*студ(?:енческого)?\.?\s*билета"
+    r"|шифр(?:\s+группы)?"
+    r")\s*[:\-–—].*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Строки, которые трогать НЕЛЬЗЯ: это преподаватель/руководитель.
+_TEACHER_LINE_RE = re.compile(
+    r"^[ \t]*(?:проверил(?:а|и)?|преподаватель|научный\s+руководитель|руководитель"
+    r"|рецензент|консультант|заведующий\s+кафедрой|доцент|профессор)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_PERSON_INITIALS_RE = re.compile(
+    r"(?<![\wА-Яа-яЁё])[А-ЯЁ][а-яё\-]{1,20}\s+[А-ЯЁ]\.\s*[А-ЯЁ]?\.?"
+)
+_PERSON_FULL_RE = re.compile(
+    r"(?<![\wА-Яа-яЁё])[А-ЯЁ][а-яё\-]{1,20}\s+[А-ЯЁ][а-яё\-]{1,20}"
+    r"\s+[А-ЯЁ][а-яё\-]{1,20}(?![\wА-Яа-яЁё])"
+)
+
+_FILENAME_KINDS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"лр|лабораторн|лаб(?![оа-я])", re.IGNORECASE), "Лабораторная_работа"),
+    (re.compile(r"практик|семинар|пз\b", re.IGNORECASE), "Практическая_работа"),
+    (re.compile(r"лекц|лекция", re.IGNORECASE), "Лекция"),
+    (re.compile(r"конспект", re.IGNORECASE), "Конспект"),
+    (re.compile(r"курсов(ая|ой|ик)", re.IGNORECASE), "Курсовая_работа"),
+    (re.compile(r"билет|экзамен", re.IGNORECASE), "Экзаменационные_билеты"),
+    (re.compile(r"контрольн|типов(ик|ой)", re.IGNORECASE), "Контрольная_работа"),
+    (re.compile(r"домашн|дз\b", re.IGNORECASE), "Домашнее_задание"),
+    (re.compile(r"реферат", re.IGNORECASE), "Реферат"),
+    (re.compile(r"отч[её]т", re.IGNORECASE), "Отчёт"),
+    (re.compile(r"методич|пособи|учебник|учебное", re.IGNORECASE), "Учебное_пособие"),
+)
+_NUMBER_IN_NAME_RE = re.compile(r"(?:№|no\.?|num)?\s*[-_ ]?(\d{1,2})(?!\d)", re.IGNORECASE)
+
+
+def _sub_identity(text: str, owner_login: str, repo_name: str) -> str:
+    """Вырезает ник владельца репозитория и название репы (в любом регистре)."""
+    result = text
+    for token in (owner_login, repo_name):
+        value = (token or "").strip()
+        if len(value) < 3:
+            continue
+        result = re.sub(
+            rf"(?<![\w\-]){re.escape(value)}(?![\w\-])", REDACTED, result, flags=re.IGNORECASE
+        )
+    return result
+
+
+def looks_like_person(line: str) -> bool:
+    """Похожа ли строка на «Иванов И.И.» / «Иванов Иван Иванович»."""
+    # Точки инициалов НЕ срезаем: иначе «И.И.» превращается в «И.И» и не распознаётся.
+    text = (line or "").strip().strip(";:,")
+    if not text or len(text) > 60:
+        return False
+    tokens = [token for token in re.split(r"\s+", text) if token]
+    if not 2 <= len(tokens) <= 4:
+        return False
+    if any(len(token) > 20 for token in tokens):
+        return False
+    initials = sum(
+        1 for token in tokens if re.fullmatch(r"(?:[А-ЯЁA-Z]\.){1,3}", token)
+    )
+    words = sum(
+        1 for token in tokens if re.fullmatch(r"[А-ЯЁA-Z][а-яёa-z\-]+", token)
+    )
+    return (initials >= 1 and words >= 1) or words >= 3
+
+
+def _redact_names_after_labels(lines: list[str]) -> list[str]:
+    """После затёртой строки авторства гасит ФИО на следующей(их) строке(ах).
+
+    В PDF/DOCX подпись часто разорвана переносом: `Выполнил:` и на следующей
+    строке — `Иванов И.И.`. Строки преподавателя (`Проверил:`) не трогаем.
+    """
+    result = list(lines)
+    budget = 0
+    for index, line in enumerate(result):
+        if _TEACHER_LINE_RE.match(line):
+            budget = 0
+            continue
+        if line.strip() == REDACTED:
+            budget = 2
+            continue
+        if budget > 0 and line.strip():
+            if looks_like_person(line):
+                result[index] = REDACTED
+                budget -= 1
+                continue
+            budget = 0
+    return result
+
+
+def sanitize_text(
+    text: str,
+    *,
+    owner_login: str = "",
+    repo_name: str = "",
+    redact_student_names: bool = True,
+) -> str:
+    """Очищает текст студенческого материала от ПДн, сохраняя строки преподавателя."""
+    if not text:
+        return ""
+
+    lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cleaned: list[str] = []
+    for line in lines:
+        if _TEACHER_LINE_RE.match(line):
+            # Строку преподавателя сохраняем (контакты из неё всё равно вычистятся ниже).
+            cleaned.append(line)
+            continue
+        cleaned.append(_STUDENT_LINE_RE.sub(REDACTED, line))
+
+    if redact_student_names:
+        cleaned = _redact_names_after_labels(cleaned)
+
+    text = "\n".join(cleaned)
+    text = _RAW_GIT_RE.sub(REDACTED, text)
+    text = _GIT_RE.sub(REDACTED, text)
+    text = _TELEGRAM_RE.sub(REDACTED, text)
+    text = _SOCIAL_RE.sub(REDACTED, text)
+    text = _HABR_RE.sub(REDACTED, text)
+    text = _EMAIL_RE.sub(REDACTED, text)
+    text = _PHONE_RE.sub(REDACTED, text)
+    text = _NICK_RE.sub(REDACTED, text)
+    text = _GROUP_FULL_RE.sub(REDACTED, text)
+    return _sub_identity(text, owner_login, repo_name)
+
+
+def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") -> str:
+    """Публичный заголовок: без ФИО студента, шифра группы, ника и ссылок."""
+    value = str(title or "")
+    value = _ANY_URL_RE.sub(" ", value)
+    value = _TELEGRAM_RE.sub(" ", value)
+    value = _NICK_RE.sub(" ", value)
+    value = _EMAIL_RE.sub(" ", value)
+    value = _GROUP_FULL_RE.sub(" ", value)
+    value = _sub_identity(value, owner_login, repo_name)
+    value = _PERSON_FULL_RE.sub(" ", value)
+    value = _PERSON_INITIALS_RE.sub(" ", value)
+    value = re.sub(r"[_]+", " ", value)
+    value = re.sub(r"[\s\-–—·•|]+", " ", value).strip(" .,:;-–—")
+    value = re.sub(r"\s{2,}", " ", value)
+    return value[:200]
+
+
+def sanitize_filename(name: str, *, owner_login: str = "", repo_name: str = "") -> str:
+    """Имя файла без ФИО/группы/ника: `ЛР3_Иванов_М8О-211Б-23.pdf` → `Лабораторная_работа_3.pdf`."""
+    raw = str(name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    stem = raw
+    extension = ""
+    if "." in raw:
+        stem, tail = raw.rsplit(".", 1)
+        cleaned_tail = re.sub(r"[^A-Za-z0-9]", "", tail).lower()
+        extension = f".{cleaned_tail}" if cleaned_tail else ""
+
+    stem = _ANY_URL_RE.sub(" ", stem)
+    stem = _NICK_RE.sub(" ", stem)
+    stem = _GROUP_FULL_RE.sub(" ", stem)
+    stem = _sub_identity(stem, owner_login, repo_name)
+    stem = _PERSON_FULL_RE.sub(" ", stem)
+    stem = _PERSON_INITIALS_RE.sub(" ", stem)
+
+    label = "Учебный_материал"
+    for pattern, value in _FILENAME_KINDS:
+        if pattern.search(stem):
+            label = value
+            break
+
+    number_match = _NUMBER_IN_NAME_RE.search(stem)
+    suffix = f"_{int(number_match.group(1))}" if number_match else ""
+    return f"{label}{suffix}{extension}"
+
+
+def neutral_description() -> str:
+    """Публичное описание для любого студенческого архива — без URL и ника."""
+    return NEUTRAL_STUDENT_DESCRIPTION
+
+
+def has_useful_text(text: str, minimum: int = MIN_USEFUL_TEXT_CHARS) -> bool:
+    """Достаточно ли содержательного текста (отсекает сканы и пустышки)."""
+    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    return len(compact) >= max(1, minimum)
+
+
+# --- PDF ------------------------------------------------------------------------
+
+def pdf_text(data: bytes) -> str:
+    """Текстовый слой PDF через `pypdf` (ленивый импорт: модуль лёгкий)."""
+    from pypdf import PdfReader  # noqa: PLC0415 — импорт только при работе с PDF
+
+    reader = PdfReader(io.BytesIO(data))
+    parts: list[str] = []
+    for page in reader.pages:
+        try:
+            parts.append(page.extract_text() or "")
+        except Exception:  # noqa: BLE001 — битая страница не должна ронять очистку
+            continue
+    return "\n\n".join(part for part in parts if part.strip())
+
+
+def sanitize_pdf_bytes(data: bytes, *, title: str = "") -> bytes | None:
+    """Обнуляет метаданные PDF (`Author`, `Creator`, `Producer`, `Title`, `Subject`).
+
+    Реальная закраска текста внутри бинарного PDF требует PyMuPDF, которого в
+    образе `scraper` нет (пересборка запрещена) — поэтому для студенческих PDF
+    мы сохраняем не сам PDF, а очищенный `.md` (см. `adapters/github_mai.py`).
+    Эта функция нужна, если PDF всё же отдаётся как файл.
+    """
+    try:
+        from pypdf import PdfReader, PdfWriter  # noqa: PLC0415
+
+        reader = PdfReader(io.BytesIO(data))
+        writer = PdfWriter()
+        for page in reader.pages:
+            writer.add_page(page)
+        writer.add_metadata(
+            {
+                "/Title": sanitize_title(title) or "Учебный материал",
+                "/Author": "",
+                "/Subject": "",
+                "/Creator": "",
+                "/Producer": "",
+                "/Keywords": "",
+            }
+        )
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        return buffer.getvalue()
+    except Exception:  # noqa: BLE001 — не смогли почистить метаданные → файл не отдаём
+        return None
+
+
+# --- DOCX -----------------------------------------------------------------------
+
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_CORE_PART = "docProps/core.xml"
+_CORE_NS = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+_DCTERMS_NS = "http://purl.org/dc/terms/"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+
+
+def _docx_paragraph_text(paragraph: Any) -> str:
+    parts: list[str] = []
+    for node in paragraph.iter():
+        if node.tag == f"{{{_W_NS}}}t":
+            parts.append(node.text or "")
+        elif node.tag == f"{{{_W_NS}}}tab":
+            parts.append("\t")
+        elif node.tag in (f"{{{_W_NS}}}br", f"{{{_W_NS}}}cr"):
+            parts.append("\n")
+    return "".join(parts)
+
+
+def docx_text(data: bytes) -> str:
+    """Текст DOCX стандартной библиотекой (`zipfile` + XML), без `python-docx`."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = set(archive.namelist())
+        if "word/document.xml" not in names:
+            raise ValueError("в архиве нет word/document.xml — это не DOCX")
+        root = ET.fromstring(archive.read("word/document.xml"))
+        paragraphs = [_docx_paragraph_text(node) for node in root.iter(f"{{{_W_NS}}}p")]
+        if "word/header1.xml" in names:
+            try:
+                header = ET.fromstring(archive.read("word/header1.xml"))
+                paragraphs += [
+                    _docx_paragraph_text(node) for node in header.iter(f"{{{_W_NS}}}p")
+                ]
+            except ET.ParseError:
+                pass
+    return "\n\n".join(item.strip() for item in paragraphs if item.strip())
+
+
+def _empty_core_properties() -> bytes:
+    """Пустой `docProps/core.xml`: `author`, `lastModifiedBy`, `comments` обнулены."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<cp:coreProperties xmlns:cp="{_CORE_NS}" xmlns:dc="{_DC_NS}" '
+        f'xmlns:dcterms="{_DCTERMS_NS}" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+        "<dc:title>Учебный материал</dc:title>"
+        "<dc:creator></dc:creator>"
+        "<cp:lastModifiedBy></cp:lastModifiedBy>"
+        "<dc:description></dc:description>"
+        "</cp:coreProperties>"
+    ).encode("utf-8")
+
+
+def sanitize_docx_bytes(data: bytes) -> bytes | None:
+    """Пересобирает DOCX с обнулёнными метаданными (остальные части без изменений)."""
+    try:
+        source = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        return None
+    try:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                payload = source.read(item.filename)
+                if item.filename == _CORE_PART:
+                    payload = _empty_core_properties()
+                target.writestr(item, payload)
+        return buffer.getvalue()
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        source.close()
+
+
+# --- Разбор источника -----------------------------------------------------------
+
+def is_anonymous_source(source: dict[str, Any] | None) -> bool:
+    """Включён ли для источника строгий режим анонимизации студентов."""
+    config = (source or {}).get("config_json") or {}
+    return bool(config.get(ANONYMIZE_FLAG))
+
+
+__all__ = [
+    "ANONYMIZE_FLAG",
+    "MIN_USEFUL_TEXT_CHARS",
+    "NEUTRAL_STUDENT_DESCRIPTION",
+    "REDACTED",
+    "docx_text",
+    "extract_institute_number",
+    "has_useful_text",
+    "is_anonymous_source",
+    "looks_like_person",
+    "neutral_description",
+    "pdf_text",
+    "sanitize_docx_bytes",
+    "sanitize_filename",
+    "sanitize_pdf_bytes",
+    "sanitize_text",
+    "sanitize_title",
+]

@@ -753,6 +753,17 @@ def mark_item_failed(item_id: int, note: str) -> None:
 # --- Диагностика ---
 
 
+def count_processing_materials() -> int:
+    """Сколько файлов `worker` индексирует прямо сейчас (контроль нагрузки на RAM)."""
+    with session() as db:
+        return int(
+            db.execute(
+                text("SELECT count(*) FROM materials WHERE status = 'processing'")
+            ).scalar_one()
+            or 0
+        )
+
+
 def health_counters() -> dict[str, int]:
     """Счётчики для /health scraper (один запрос)."""
     stmt = text(

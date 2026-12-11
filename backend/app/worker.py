@@ -32,6 +32,7 @@ from . import storage
 from .ai_service import extract_metadata_sync, get_embeddings
 from .config import settings
 from .services import extractors
+from .services.privacy import is_anonymous_material, sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,19 @@ def _download(storage_key: str) -> bytes:
         response.release_conn()
 
 
+def _material_tags(material_id: int) -> list[str]:
+    """Теги материала (для `anonymous-source` — очистка текста перед чанками)."""
+    try:
+        with _db_engine().begin() as conn:
+            row = conn.execute(
+                text("SELECT tags FROM materials WHERE id = :id"), {"id": material_id}
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001 — без тегов индексация всё равно идёт
+        logger.warning("Не удалось прочитать теги материала %s: %s", material_id, exc)
+        return []
+    return [str(tag) for tag in (row[0] or [])] if row else []
+
+
 def _extract_pdf(pdf_bytes: bytes) -> tuple[str, str | None]:
     """Текстовый слой PDF; если он пуст/крошечный — OCR первых страниц."""
     text = extractors.extract_pdf_text(pdf_bytes)
@@ -120,9 +134,24 @@ def _index_text(
     storage_key: str,
     extracted_text: str,
     note: str | None = None,
+    *,
+    anonymous: bool = False,
 ) -> None:
     """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`."""
     extracted_text = extractors.clean_extracted_text(extracted_text)
+
+    if anonymous:
+        # Двойная защита (Фаза 6): scraper уже обезличил файл, но перед записью
+        # чанков повторно вырезаем ФИО/контакты/ссылки студентов — в RAG они
+        # попасть не должны даже гипотетически.
+        before = len(extracted_text)
+        extracted_text = sanitize_text(extracted_text)
+        logger.info(
+            "Материал %s: студенческий архив — текст обезличен (%s → %s симв.)",
+            material_id,
+            before,
+            len(extracted_text),
+        )
 
     if not extracted_text.strip():
         logger.warning("Материал %s: текст не извлечён вообще", material_id)
@@ -133,7 +162,9 @@ def _index_text(
     ai_meta = extract_metadata_sync(extracted_text)
     ai_title = ai_meta.get("title", "")
     ai_disc = ai_meta.get("discipline", "")
-    ai_teacher = ai_meta.get("teacher", "")
+    # Для студенческого архива преподавателя из LLM не берём: модель легко
+    # подставит сюда автора-студента с титульника.
+    ai_teacher = "" if anonymous else ai_meta.get("teacher", "")
     ai_course = ai_meta.get("course")
 
     raw_chunks = extractors.split_text(extracted_text)
@@ -212,6 +243,7 @@ def _process(material_id: int, storage_key: str) -> None:
     update_status(material_id, "processing")
 
     try:
+        anonymous = is_anonymous_material(_material_tags(material_id))
         data = _download(storage_key)
         kind = extractors.detect_kind(storage_key, None, data)
 
@@ -231,7 +263,7 @@ def _process(material_id: int, storage_key: str) -> None:
         else:
             extracted_text, note = extractors.extract_text(kind, data)
 
-        _index_text(material_id, storage_key, extracted_text, note)
+        _index_text(material_id, storage_key, extracted_text, note, anonymous=anonymous)
 
     except Exception as exc:  # noqa: BLE001 — статус обязан отражать любую ошибку
         logger.exception("Ошибка обработки материала %s (файл %s)", material_id, storage_key)

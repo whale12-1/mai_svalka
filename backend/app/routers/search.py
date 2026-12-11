@@ -14,6 +14,7 @@ from ..ai_service import get_embedding, ask_gigachat, extract_search_keywords, r
 from ..llm_client import provider_used
 from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
 from ..services.material_types import normalize_material_type
+from ..services.privacy import public_tags
 from ..services.teacher_context import (
     build_teacher_context,
     detect_teachers,
@@ -170,7 +171,7 @@ async def search(
             MaterialListOut(
                 id=m.id, title=m.title, teacher=m.teacher or "",
                 discipline=m.discipline, institute=m.institute or "",
-                type=m.type, tags=m.tags or [], score=m.score,
+                type=m.type, tags=public_tags(m.tags), score=m.score,
                 course=m.course, downloads=m.downloads or 0,
                 status=m.status or "ready", created_at=m.created_at,
             )

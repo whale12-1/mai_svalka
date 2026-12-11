@@ -44,3 +44,12 @@ def test_ignore_paths_override_enables_explicit_exception() -> None:
     assert _file_allowed(ctx, FILES_MAI_PDF) is True
     # остальные пути того же хоста по-прежнему закрыты
     assert _file_allowed(ctx, "https://files.mai.ru/site/other/secret.pdf") is False
+
+
+def test_respect_robots_false_allows_everything() -> None:
+    """`respect_robots: false` (доверенные учебные разделы МАИ) отключает проверку."""
+    ctx = SimpleNamespace(
+        robots=_Robots(False), ignored_robot_paths=[], respect_robots=False
+    )
+    assert _file_allowed(ctx, FILES_MAI_PDF) is True
+    assert _file_allowed(ctx, "https://files.mai.ru/site/other/secret.pdf") is True

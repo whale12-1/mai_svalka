@@ -28,6 +28,7 @@ from ..services import extractors
 from ..services.downloads import content_disposition
 from ..services.material_types import normalize_material_type
 from ..services.materials_service import create_material_record, resolve_material_links
+from ..services.privacy import public_tags
 
 router = APIRouter(prefix="/materials", tags=["materials"])
 
@@ -95,7 +96,7 @@ def _to_list(m: Material) -> MaterialListOut:
         discipline=m.discipline or "",
         institute=m.institute or "",
         type=m.type,
-        tags=m.tags or [],
+        tags=public_tags(m.tags or []),
         score=m.score or 0,
         downloads=m.downloads or 0,
         status=m.status or "ready",
@@ -109,7 +110,7 @@ def _to_out(m: Material) -> MaterialOut:
         id=m.id, title=m.title, description=m.description,
         discipline=m.discipline, institute=m.institute,
         course=m.course, semester=m.semester, teacher=m.teacher,
-        type=m.type, tags=m.tags, score=m.score, views=m.views,
+        type=m.type, tags=public_tags(m.tags), score=m.score, views=m.views,
         downloads=m.downloads, created_at=m.created_at,
         institute_id=m.institute_id, subject_id=m.subject_id, teacher_id=m.teacher_id,
         status=m.status or "ready", error_message=m.error_message, updated_at=m.updated_at,

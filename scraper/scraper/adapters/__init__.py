@@ -16,6 +16,7 @@ from .base import (
 from .mai_official import MaiOfficialAdapter
 from .teacher_reviews import TeacherReviewsAdapter
 from .universal import UniversalWebAdapter
+from .github_mai import GithubMaiAdapter
 
 logger = get_logger("adapters")
 
@@ -23,6 +24,8 @@ ADAPTER_REGISTRY: dict[str, type[BaseSiteAdapter]] = {
     "universal": UniversalWebAdapter,
     "mai_official": MaiOfficialAdapter,
     "teacher_reviews": TeacherReviewsAdapter,
+    # Фаза 6: студенческие архивы МАИ на GitHub (строгая анонимизация).
+    "github_mai": GithubMaiAdapter,
 }
 
 
@@ -40,6 +43,7 @@ __all__ = [
     "ArticleItem",
     "BaseSiteAdapter",
     "FileCandidate",
+    "GithubMaiAdapter",
     "MaiOfficialAdapter",
     "ParsedPage",
     "ReviewItem",

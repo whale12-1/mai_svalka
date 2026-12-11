@@ -4,14 +4,56 @@
 """
 from __future__ import annotations
 
+import time
 from typing import Any, BinaryIO
 
 import httpx
 
+from .. import repository
 from ..logging_setup import get_logger
 from ..settings import Settings
 
 logger = get_logger("pipeline.materials")
+
+#: Пауза между проверками очереди индексации (сек).
+QUEUE_POLL_SECONDS = 7.0
+#: Максимум ожидания, пока `worker` разгребёт очередь (сек): 15 минут.
+QUEUE_WAIT_TIMEOUT = 900.0
+
+
+def wait_for_worker_slot(
+    settings: Settings,
+    *,
+    max_processing: int | None = None,
+    timeout: float = QUEUE_WAIT_TIMEOUT,
+    pause: float = QUEUE_POLL_SECONDS,
+) -> int:
+    """Ждёт, пока в индексации останется меньше `max_processing` файлов.
+
+    Защита RAM: реальный PDF пособия МАИ даёт 500–900 чанков и заметный пик
+    памяти у `worker`. Заливать сотни файлов залпом нельзя — держим очередь
+    короткой и разбираем её последовательно.
+    """
+    limit = max(1, max_processing or settings.max_processing_materials)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            pending = repository.count_processing_materials()
+        except Exception as exc:  # noqa: BLE001 — сбой БД не должен рвать сбор
+            logger.warning("Не удалось проверить очередь индексации: %s", exc)
+            return 0
+        if pending < limit:
+            return pending
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "Очередь индексации всё ещё занята (%s файлов) — продолжаю по таймауту",
+                pending,
+            )
+            return pending
+        logger.info(
+            "В очереди индексации %s файлов (лимит %s) — пауза %.0f c", pending, limit, pause
+        )
+        time.sleep(pause)
 
 
 def ingest_file(
@@ -32,6 +74,7 @@ def ingest_file(
     institute_id: int | None = None,
     subject_id: int | None = None,
     teacher_id: int | None = None,
+    is_anonymous_source: bool = False,
 ) -> dict[str, Any] | None:
     data = {
         "title": title[:300],
@@ -43,6 +86,10 @@ def ingest_file(
         "source_url": source_url[:1000],
         "file_sha256": sha256,
     }
+    if is_anonymous_source:
+        # Студенческий архив: backend поставит тег `anonymous-source` (worker
+        # чистит текст перед записью чанков) и не добавит ссылку в описание.
+        data["is_anonymous_source"] = "1"
     if course:
         data["course"] = str(course)
     # Явные ID дерева знаний (если scraper смог однозначно их определить).

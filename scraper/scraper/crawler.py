@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import repository
+from . import privacy
 from .adapters import create_adapter
 from .ai.classifier import SubjectMatcher, classify_material
 from .ai.client import GigaChatJSON
@@ -24,6 +25,33 @@ from .settings import Settings
 logger = get_logger("crawler")
 
 MAX_INGEST_FAILURES = 3
+
+#: Вежливая задержка для источников с `respect_robots: false` (сек): сайт
+#: доверенный и публичный, но залпом его обходить нельзя.
+POLITE_DELAY_MIN = 2.0
+POLITE_DELAY_MAX = 2.5
+
+#: «Анти-мусор» для mai.ru / files.mai.ru: административные документы в
+#: библиотеку не нужны, а `max_pages` на них тратится.
+ADMIN_DOCUMENT_MARKERS = (
+    "приказ",
+    "объявлен",
+    "договор",
+    "положени",
+    "устав",
+    "лиценз",
+    "анкета",
+    "согласие",
+    "бланк_заявлен",
+    "бланк заявлен",
+    "расписание_звонков",
+    "расписание звонков",
+    "конкурс_ппс",
+    "конкурс ппс",
+    "вакансии",
+)
+#: Домены, к которым применяется «анти-мусор» (официальные разделы МАИ).
+ADMIN_FILTER_DOMAINS = ("mai.ru", "files.mai.ru")
 
 
 @dataclass(slots=True)
@@ -69,6 +97,14 @@ class CrawlContext:
         self.subject_map = {str(item["canonical_name"]): int(item["id"]) for item in subjects}
         self.limiter = RateLimiter(settings.delay_min, settings.delay_max)
         # robots.txt проверяется и для файлов (см. `_file_allowed`).
+        # `respect_robots: false` — только для доверенных публичных учебных разделов МАИ
+        # (files.mai.ru отдаёт `Disallow: /`, но методички кафедр — открытые).
+        self.respect_robots = bool((self.source.get("config_json") or {}).get("respect_robots", True))
+        self.anonymize_student = privacy.is_anonymous_source(self.source)
+        self.skip_admin_documents = bool(
+            (self.source.get("config_json") or {}).get("skip_admin_documents", True)
+        )
+        self.default_institute_id = _default_institute_id(self.source)
         self.robots = robots
         self.ignored_robot_paths = [
             str(p) for p in (self.source.get("config_json") or {}).get("robots_ignore_paths") or []
@@ -80,16 +116,45 @@ class CrawlContext:
         institute_id = self.institute_map.get(classification.get("institute_number") or 0)
         if institute_id:
             return institute_id
-        return self.subject_institute_map.get(str(classification.get("canonical_subject") or ""))
+        fallback = self.subject_institute_map.get(str(classification.get("canonical_subject") or ""))
+        return fallback or self.default_institute_id
+
+
+def _default_institute_id(source: dict[str, Any]) -> int | None:
+    """`default_institute_id` источника или номер из `config_json.default_institute`."""
+    config = source.get("config_json") or {}
+    explicit = source.get("default_institute_id") or config.get("default_institute")
+    try:
+        number = int(explicit) if explicit is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= number <= 12:
+        return None
+    return repository.institute_ids_by_number().get(number)
+
+
+def is_admin_document(url: str, anchor_text: str = "") -> bool:
+    """Административный документ МАИ (приказ, положение, бланк…) — не учебный материал."""
+    from urllib.parse import urlsplit as _urlsplit
+
+    host = (_urlsplit(url).netloc or "").lower()
+    if not any(host == domain or host.endswith("." + domain) for domain in ADMIN_FILTER_DOMAINS):
+        return False
+    haystack = f"{url} {anchor_text}".lower().replace("%20", " ")
+    return any(marker in haystack for marker in ADMIN_DOCUMENT_MARKERS)
 
 
 def _file_allowed(ctx: CrawlContext, url: str) -> bool:
     """Разрешено ли скачивание файла.
 
     `robots.txt` — правило хоста: `files.mai.ru` отдаёт `Disallow: /`, поэтому его
-    файлы не качаем. Осознанное исключение задаётся в источнике:
-    `config_json.robots_ignore_paths: ["/site/unit/control/"]`.
+    файлы не качаем. Осознанные исключения:
+    * `config_json.robots_ignore_paths: ["/site/unit/control/"]` — по префиксу пути;
+    * `config_json.respect_robots: false` — только для доверенных публичных учебных
+      разделов МАИ (задержка при этом поднимается до ≥ 2 с).
     """
+    if not getattr(ctx, "respect_robots", True):
+        return True
     if ctx.robots is None:
         return True
     path = urlsplit(url).path or "/"
@@ -105,6 +170,10 @@ def _file_allowed(ctx: CrawlContext, url: str) -> bool:
 def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str) -> None:
     """Жёсткие фильтры → классификация ИИ → очередь → (авто)ингест."""
     settings = ctx.settings
+    if ctx.skip_admin_documents and is_admin_document(candidate.url, candidate.anchor_text):
+        ctx.stats.items_skipped += 1
+        logger.info("административный документ пропущен: %s", candidate.url)
+        return
     if not _file_allowed(ctx, candidate.url):
         ctx.stats.items_skipped += 1
         return
@@ -130,6 +199,15 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                 page_markdown=page_markdown,
             )
 
+            # Публичные поля: для студенческого источника имя/заголовок/описание очищаются.
+            title_value = classification["clean_title"] or "Учебный материал"
+            filename_value = downloaded.filename
+            description_value = f"Автоматически собрано: {candidate.page_url}"
+            if ctx.anonymize_student:
+                title_value = privacy.sanitize_title(title_value) or "Учебный материал"
+                filename_value = privacy.sanitize_filename(filename_value)
+                description_value = privacy.neutral_description()
+
             if not classification["is_educational"]:
                 moderation_status = "rejected"
                 note = "AI: не учебный материал"
@@ -147,12 +225,12 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                     "item_kind": "material",
                     "url": candidate.page_url[:1000],
                     "file_url": downloaded.url[:1000],
-                    "filename": downloaded.filename[:300],
+                    "filename": filename_value[:300],
                     "mime_type": downloaded.mime[:120],
                     "file_size": downloaded.size,
                     "file_sha256": downloaded.sha256,
                     "file_md5": downloaded.md5,
-                    "title": classification["clean_title"][:300],
+                    "title": title_value[:300],
                     "payload_json": {
                         "page_url": candidate.page_url,
                         "anchor_text": candidate.anchor_text,
@@ -170,15 +248,17 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
             ctx.stats.items_created += 1
 
             if moderation_status == "approved" and ctx.ingested < settings.max_ingest_per_run:
-                from .pipeline.materials import ingest_file
+                from .pipeline.materials import ingest_file, wait_for_worker_slot
 
+                # Не заливаем залпом: ждём, пока `worker` разгребёт индексацию.
+                wait_for_worker_slot(settings)
                 result = ingest_file(
                     settings,
                     fileobj=downloaded.tmp,
-                    filename=downloaded.filename,
+                    filename=filename_value,
                     mime=downloaded.mime,
-                    title=classification["clean_title"],
-                    description=f"Автоматически собрано: {candidate.page_url}",
+                    title=title_value,
+                    description=description_value,
                     discipline=classification["canonical_subject"],
                     institute=(
                         f"Институт №{classification['institute_number']}"
@@ -188,10 +268,11 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                     course=classification.get("course"),
                     teacher=classification.get("teacher_name") or "",
                     db_type=classification["db_type"],
-                    source_url=downloaded.url,
+                    source_url="" if ctx.anonymize_student else downloaded.url,
                     sha256=downloaded.sha256,
                     institute_id=ctx.resolve_institute_id(classification),
                     subject_id=ctx.subject_map.get(str(classification.get("canonical_subject") or "")),
+                    is_anonymous_source=ctx.anonymize_student,
                 )
                 if result and result.get("material_id"):
                     repository.mark_item_ingested(int(item_id), int(result["material_id"]), "ingested")
@@ -249,6 +330,11 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
         file_url = item.get("file_url")
         if not file_url:
             continue
+        if ctx.skip_admin_documents and is_admin_document(file_url):
+            repository.mark_item_ingested(
+                int(item["id"]), None, "административный документ — пропуск"
+            )
+            continue
         if not _file_allowed(ctx, file_url):
             repository.mark_item_ingested(
                 int(item["id"]), None, "robots.txt запрещает скачивание"
@@ -266,13 +352,24 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
 
         try:
             with download_attachment(download_client, file_url, ctx.settings) as downloaded:
+                from .pipeline.materials import ingest_file, wait_for_worker_slot
+
+                title_value = item.get("title") or downloaded.filename
+                filename_value = item.get("filename") or downloaded.filename
+                description_value = f"Автоматически собрано: {item.get('url') or downloaded.url}"
+                if ctx.anonymize_student:
+                    title_value = privacy.sanitize_title(title_value) or "Учебный материал"
+                    filename_value = privacy.sanitize_filename(filename_value)
+                    description_value = privacy.neutral_description()
+
+                wait_for_worker_slot(ctx.settings)
                 result = ingest_file(
                     ctx.settings,
                     fileobj=downloaded.tmp,
-                    filename=item.get("filename") or downloaded.filename,
+                    filename=filename_value,
                     mime=item.get("mime_type") or downloaded.mime,
-                    title=item.get("title") or downloaded.filename,
-                    description=f"Автоматически собрано: {item.get('url') or downloaded.url}",
+                    title=title_value,
+                    description=description_value,
                     discipline=str(findings.get("canonical_subject") or ""),
                     institute=(
                         f"Институт №{findings['institute_number']}"
@@ -282,10 +379,11 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
                     course=findings.get("course"),
                     teacher=str(findings.get("teacher_name") or ""),
                     db_type=str(findings.get("db_type") or "other"),
-                    source_url=item.get("url") or downloaded.url,
+                    source_url="" if ctx.anonymize_student else (item.get("url") or downloaded.url),
                     sha256=downloaded.sha256,
                     institute_id=ctx.resolve_institute_id(findings),
                     subject_id=ctx.subject_map.get(str(findings.get("canonical_subject") or "")),
+                    is_anonymous_source=ctx.anonymize_student,
                 )
         except (FileTooLarge, UnsupportedAttachment) as exc:
             repository.mark_item_ingested(int(item["id"]), None, f"download failed: {exc}")
@@ -316,10 +414,28 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
         )
         return RunStats()
 
+    # Фаза 6: студенческие GitHub-архивы собираются отдельным адаптером (API, не HTML).
+    if str(source.get("adapter_name") or "").strip().lower() == "github_mai":
+        from .adapters.github_mai import run_github_source
+
+        return run_github_source(settings, source, trigger=trigger)
+
     source_id = int(source["id"])
     run_id = repository.create_run(source_id, trigger)
     ctx = CrawlContext(settings, source, run_id)
     adapter = create_adapter(source, settings)
+
+    if not ctx.respect_robots:
+        # Доверенный публичный раздел МАИ: robots игнорируем, но держим паузу ≥ 2 c.
+        ctx.limiter = RateLimiter(
+            max(settings.delay_min, POLITE_DELAY_MIN), max(settings.delay_max, POLITE_DELAY_MAX)
+        )
+        logger.info(
+            "Источник %s: respect_robots=false, задержка %.1f–%.1f c",
+            source_id,
+            ctx.limiter.min_delay,
+            ctx.limiter.max_delay,
+        )
 
     max_pages = max(1, min(int(source.get("max_pages") or settings.max_pages_default), 5000))
     max_depth = int(adapter.config.get("max_depth", settings.max_depth_default))
@@ -339,7 +455,10 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
     try:
         verify_ssl = bool(adapter.config.get("verify_ssl", settings.verify_ssl))
         with make_client(settings, verify=verify_ssl) as client:
-            robots = RobotsCache(client, settings.user_agent)
+            if ctx.respect_robots:
+                robots = RobotsCache(client, settings.user_agent)
+            else:
+                robots = None
             ctx.robots = robots
             frontier: deque[tuple[str, int]] = deque()
 
@@ -358,7 +477,7 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
                 ctx.stats.pages_scanned += 1
                 ctx.limiter.wait(url)
 
-                if not robots.allowed(url):
+                if robots is not None and not robots.allowed(url):
                     ctx.stats.items_skipped += 1
                     logger.info("robots.txt запрещает обход %s", url)
                     continue

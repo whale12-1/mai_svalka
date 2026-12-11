@@ -1,0 +1,167 @@
+"""Тесты слоя конфиденциальности: ПДн студентов вычищаются, преподаватели остаются.
+
+Офлайн, без сети и без ML (`scraper` намеренно лёгкий).
+"""
+import io
+
+import pytest
+
+from scraper.privacy import (
+    MIN_USEFUL_TEXT_CHARS,
+    REDACTED,
+    docx_text,
+    extract_institute_number,
+    has_useful_text,
+    is_anonymous_source,
+    neutral_description,
+    pdf_text,
+    sanitize_docx_bytes,
+    sanitize_filename,
+    sanitize_pdf_bytes,
+    sanitize_text,
+    sanitize_title,
+)
+
+
+def test_student_author_line_redacted_teacher_line_kept() -> None:
+    text = (
+        "Лабораторная работа №3\n"
+        "Выполнил: Иванов И.И., гр. М8О-211Б-23\n"
+        "Проверил: проф. Петров П.П.\n"
+        "Группа: М8О-211Б-23\n"
+        "Студенческий билет: 1234567\n"
+        "Полезный текст работы.\n"
+    )
+    cleaned = sanitize_text(text)
+    assert "Иванов" not in cleaned
+    assert "М8О-211Б-23" not in cleaned
+    assert "1234567" not in cleaned
+    assert REDACTED in cleaned
+    # Преподаватель сохраняется — это официальный автор проверки.
+    assert "Проверил: проф. Петров П.П." in cleaned
+    assert "Полезный текст работы." in cleaned
+
+
+def test_name_on_next_line_after_label_is_redacted() -> None:
+    cleaned = sanitize_text("Выполнил:\nИванов И.И.\nПроверил:\nПетров П.П.\n")
+    assert "Иванов И.И." not in cleaned
+    # Строка преподавателя не гасится.
+    assert "Петров П.П." in cleaned
+
+
+def test_contacts_and_personal_links_removed() -> None:
+    text = (
+        "Пишите: student123@example.com, тел. +7 (999) 123-45-67, "
+        "tg @student123, https://vk.com/student123, "
+        "https://github.com/student123/labs, https://t.me/mai_student "
+    )
+    cleaned = sanitize_text(text)
+    for fragment in (
+        "student123@example.com",
+        "123-45-67",
+        "@student123",
+        "vk.com/student123",
+        "github.com/student123",
+        "t.me/mai_student",
+    ):
+        assert fragment not in cleaned, fragment
+
+
+def test_owner_login_and_repo_name_removed_anywhere() -> None:
+    text = (
+        "Автор репозитория vitosotdihaet собрал mai-fundinf-labs.\n"
+        "Ссылка: raw.githubusercontent.com/vitosotdihaet/mai-fundinf-labs/main/readme.md\n"
+    )
+    cleaned = sanitize_text(text, owner_login="vitosotdihaet", repo_name="mai-fundinf-labs")
+    assert "vitosotdihaet" not in cleaned.lower()
+    assert "mai-fundinf-labs" not in cleaned.lower()
+
+
+def test_filename_and_title_have_no_pii() -> None:
+    assert sanitize_filename("ЛР2_Сидоров_АВ_М3О-205Б-24.pdf") == "Лабораторная_работа_2.pdf"
+    assert sanitize_filename("ЛР3_Иванов_ИИ_М8О-211Б-23.pdf") == "Лабораторная_работа_3.pdf"
+    assert sanitize_filename("Лекция_01_ООП.pdf") == "Лекция_1.pdf"
+
+    title = sanitize_title(
+        "ЛР3 Иванов И.И. М8О-211Б-23 https://github.com/student123/labs"
+    )
+    assert "Иванов" not in title
+    assert "github.com" not in title
+    assert "М8О-211Б-23" not in title
+
+
+def test_neutral_description_has_no_url() -> None:
+    description = neutral_description()
+    assert description == "Открытый студенческий архив МАИ"
+    assert "http" not in description
+    assert "github" not in description.lower()
+
+
+def test_institute_number_from_group_code() -> None:
+    assert extract_institute_number("М8О-211Б-23") == 8
+    assert extract_institute_number("ЛР3_Сидоров_М3О-205Б-24.pdf") == 3
+    assert extract_institute_number("нет шифра") is None
+    assert extract_institute_number(None, "") is None
+
+
+def test_useful_text_gate_skips_scans() -> None:
+    assert has_useful_text("короткий текст") is False
+    assert has_useful_text("а" * (MIN_USEFUL_TEXT_CHARS + 1)) is True
+
+
+def test_is_anonymous_source_flag() -> None:
+    source = {"config_json": {"anonymize_student_content": True}}
+    assert is_anonymous_source(source) is True
+    assert is_anonymous_source({"config_json": {}}) is False
+    assert is_anonymous_source({}) is False
+
+
+def test_pdf_metadata_is_wiped() -> None:
+    """`pypdf` есть в образе `scraper`: метаданные PDF обнуляются."""
+    pypdf = pytest.importorskip("pypdf")
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_metadata({"/Author": "Иванов И.И.", "/Creator": "Word", "/Title": "ЛР1"})
+    buffer = io.BytesIO()
+    writer.write(buffer)
+
+    cleaned = sanitize_pdf_bytes(buffer.getvalue(), title="ЛР1 М8О-211Б-23")
+    assert cleaned is not None
+    reader = pypdf.PdfReader(io.BytesIO(cleaned))
+    metadata = reader.metadata or {}
+    assert not (metadata.get("/Author") or "")
+    assert not (metadata.get("/Creator") or "")
+    assert "Иванов" not in str(metadata.get("/Title") or "")
+    assert pdf_text(cleaned) == ""
+
+
+def test_docx_text_and_metadata_wipe() -> None:
+    """DOCX читается стандартной библиотекой, `docProps/core.xml` обнуляется."""
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>Выполнил: Иванов И.И.</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Полиморфизм и наследование в ООП.</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    core_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/'
+        'metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:creator>Иванов И.И.</dc:creator></cp:coreProperties>"
+    )
+    raw = io.BytesIO()
+    import zipfile
+
+    with zipfile.ZipFile(raw, "w") as archive:
+        archive.writestr("word/document.xml", document_xml)
+        archive.writestr("docProps/core.xml", core_xml)
+    data = raw.getvalue()
+
+    assert "Полиморфизм" in docx_text(data)
+
+    cleaned = sanitize_docx_bytes(data)
+    assert cleaned is not None
+    with zipfile.ZipFile(io.BytesIO(cleaned)) as archive:
+        core = archive.read("docProps/core.xml").decode("utf-8")
+    assert "Иванов" not in core
