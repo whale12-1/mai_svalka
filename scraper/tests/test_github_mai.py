@@ -10,6 +10,7 @@ from scraper.adapters import github_mai
 from scraper.adapters.github_mai import (
     collect_repos,
     decode_plain,
+    looks_like_mai,
     raw_url,
     repo_full_name,
     select_files,
@@ -75,9 +76,27 @@ def test_collect_repos_seeds_and_search_without_forks() -> None:
             self.calls += 1
             return {
                 "items": [
-                    {"full_name": "newbie/mai-labs", "fork": False, "size": 5000},
-                    {"full_name": "empty/repo", "fork": False, "size": 1},
-                    {"full_name": "forked/mai", "fork": True, "size": 9000},
+                    {
+                        "full_name": "newbie/mai-labs",
+                        "description": "лабы МАИ",
+                        "fork": False,
+                        "size": 5000,
+                    },
+                    {"full_name": "empty/repo", "description": "МАИ", "fork": False, "size": 1},
+                    {"full_name": "forked/mai", "description": "МАИ", "fork": True, "size": 9000},
+                    # GitHub ищет по подстроке: эти результаты не про МАИ
+                    {
+                        "full_name": "XiaoLan9999/maimai-dghub-link",
+                        "description": "maimai",
+                        "fork": False,
+                        "size": 9000,
+                    },
+                    {
+                        "full_name": "IceCreamYou/MainLoop.js",
+                        "description": "game loop",
+                        "fork": False,
+                        "size": 9000,
+                    },
                 ]
             }
 
@@ -86,12 +105,39 @@ def test_collect_repos_seeds_and_search_without_forks() -> None:
         api,
         {
             "seed_repos": ["vitosotdihaet/mai-labs"],
-            "search_queries": ["М8О"],
-            "max_search_repos": 1,
+            "search_queries": ["mai labs"],
+            "max_search_repos": 5,
             "min_repo_size_kb": 30,
         },
     )
     assert repos == ["vitosotdihaet/mai-labs", "newbie/mai-labs"]
+
+
+def test_looks_like_mai_filters_foreign_repos() -> None:
+    assert looks_like_mai({"full_name": "denfad/LabsMAI", "description": ""}) is True
+    assert looks_like_mai({"full_name": "calculation-methods/M8O-408B-20"}) is True
+    assert looks_like_mai({"full_name": "someone/М8О-211Б"}) is True
+    assert looks_like_mai({"full_name": "DVDemon/mai_oop"}) is True
+    assert looks_like_mai({"full_name": "user/game", "description": "MAI labs demo"}) is True
+    assert looks_like_mai({"full_name": "IceCreamYou/MainLoop.js"}) is False
+    assert looks_like_mai({"full_name": "cunninghamp/Start-MailGen.ps1"}) is False
+
+
+def test_tree_cache_roundtrip(tmp_path) -> None:
+    path = str(tmp_path / "cache.json")
+    cache = {"owner/repo": {"branch": "main", "files": [{"path": "a.pdf"}], "checked_at": 1e12}}
+    github_mai.save_cache(cache, path)
+    loaded = github_mai.load_cache(path)
+    assert loaded["owner/repo"]["branch"] == "main"
+    assert loaded["owner/repo"]["files"] == [{"path": "a.pdf"}]
+
+
+def test_tree_cache_drops_expired(tmp_path) -> None:
+    path = str(tmp_path / "cache.json")
+    stale = {"owner/old": {"branch": "main", "files": [], "checked_at": 1.0}}
+    github_mai.save_cache(stale, path)
+    assert github_mai.load_cache(path) == {}
+
 
 
 def test_decode_plain_handles_cp1251() -> None:

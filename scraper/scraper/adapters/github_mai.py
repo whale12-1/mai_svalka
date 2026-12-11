@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -42,33 +44,59 @@ logger = get_logger("adapter.github_mai")
 GITHUB_API = "https://api.github.com"
 RAW_BASE = "https://raw.githubusercontent.com"
 
-#: Подтверждённые живые учебные репозитории МАИ (проверены 2026-12-11).
+#: Подтверждённые живые учебные репозитории МАИ (проверены 2026-12-11/12).
 DEFAULT_SEED_REPOS: tuple[str, ...] = (
-    "vitosotdihaet/mai-labs",
+    # базовые (проверены в Фазе 6)
+    "vitosotdihaet/mai-labs",              # → mai-fundinf-labs (GitHub редиректит)
     "vitosotdihaet/mai-oop-labs",
     "tutkarma/mai_study",
     "gosha20777/MAI",
     "mr8bit/ml_lecture",
+    # найдены поиском GitHub API (Фаза 6.1): реальные МАИ-репы с лабами/конспектами
+    "denfad/LabsMAI",                       # 27 МБ, лабы разных кафедр
+    "Esillicher/MAI-projects",              # 17 МБ, проекты/курсовые
+    "DVDemon/mai_oop_examples_public",      # 47 МБ, примеры ООП
+    "DVDemon/mai_oop",                      # 41 МБ, ООП: лабы/лекции
+    "calculation-methods/M8O-408B-20",      # 86 МБ, расчётные работы М8О
+    "calculation-methods/M8O-409B-20",      # 24 МБ, расчётные работы М8О
+    "Diwan1337/MAI-M8O-110BV",              # 59 МБ, М8О-110БВ
+    "C4be/MAI-M8O-109CB-BD-2024-2025",      # 3.6 МБ, БД/М8О
+    "andreysk0304/sem2_mai_python_labs",    # лабы Python
+    "andreysk0304/ipr_labs_mai_2026",       # ИПР лабы
+    "MilenaFugutova/Python-MAI",            # Python-практикум МАИ
+    "zggff/MAI_OS",                         # операционные системы
+    "Lidne/BigDataConspects",               # конспекты BigData
 )
 
-#: Автопоиск: шифры групп МАИ и типовые названия студенческих реп.
+#: Автопоиск: шифры групп МАИ, предметы и типовые названия студенческих реп.
 DEFAULT_SEARCH_QUERIES: tuple[str, ...] = (
     "МАИ лабораторные",
     "МАИ конспекты",
     "М8О",
     "М3О",
-    "М4О",
     "М1О",
     "М2О",
+    "М4О",
+    "М5О",
     "М6О",
+    "М7О",
+    "МАИ методичка",
+    "МАИ билеты",
+    "МАИ лекции",
     "mai-labs",
+    "mai oop",
+    "MAI M8O",
 )
+
 
 ALLOWED_EXT: tuple[str, ...] = (".pdf", ".docx", ".md", ".txt")
 MIN_FILE_BYTES = 1_536
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MIN_REPO_SIZE_KB = 30
 MAX_FILES_PER_REPO = 40
+#: Кэш деревьев: без него каждый прогон тратит квоту API на те же репозитории.
+CACHE_PATH = os.getenv("SCRAPER_GH_CACHE", "/tmp/github_mai_cache.json")
+CACHE_TTL_HOURS = float(os.getenv("SCRAPER_GH_CACHE_TTL_HOURS", "72"))
 #: Нейтральный URL для классификатора: без ника/репы и без «доверенного» домена
 #: (иначе сработал бы пониженный порог авто-одобрения для официальных пособий).
 NEUTRAL_CLASSIFY_URL = "https://student-archive.example/{}"
@@ -246,6 +274,82 @@ def repo_full_name(value: str) -> str:
     return "/".join(parts[:2])
 
 
+# --- Кэш деревьев (экономия квоты GitHub API) ------------------------------------
+
+def load_cache(path: str | None = None) -> dict[str, dict[str, Any]]:
+    """Читает кэш деревьев, отбрасывая просроченные записи."""
+    target = path or CACHE_PATH
+    try:
+        with open(target, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    now = time.time()
+    ttl = CACHE_TTL_HOURS * 3600
+    fresh: dict[str, dict[str, Any]] = {}
+    for repo, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            checked = float(entry.get("checked_at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if now - checked <= ttl:
+            fresh[str(repo)] = entry
+    return fresh
+
+
+def save_cache(cache: dict[str, dict[str, Any]], path: str | None = None) -> None:
+    """Пишет кэш атомарно (`tmp` + `os.replace`): обрыв не портит файл."""
+    target = path or CACHE_PATH
+    tmp = f"{target}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(cache, handle, ensure_ascii=False)
+        os.replace(tmp, target)
+    except OSError as exc:  # noqa: BLE001 — кэш не должен ронять сбор
+        logger.warning("Не удалось сохранить кэш GitHub-деревьев: %s", exc)
+
+
+
+#: Признаки «это про МАИ» в имени/описании репозитория (для автопоиска).
+_MAI_MARKERS = (
+    "mai", "маи", "m8o", "m3o", "m1o", "m2o", "m4o", "m5o", "m6o", "m7o",
+    "м8о", "м3о", "м1о", "м2о", "м4о", "м5о", "м6о", "м7о",
+)
+#: Ложные срабатывания поиска («MainLoop», «MailGen», «maimai»).
+_MAI_FALSE_POSITIVE = (
+    "mainloop", "mailgen", "mail-", "maimai", "main", "gmail", "mail",
+)
+def looks_like_mai(row: dict[str, Any]) -> bool:
+    """Похож ли результат `/search/repositories` на учебный репозиторий МАИ.
+
+    GitHub ищет по подстроке, поэтому `mai labs` приносит `MainLoop.js`,
+    `Start-MailGen.ps1` и `maimai-*`. Отбрасываем их до запроса дерева
+    (экономия квоты API без токена).
+    """
+    name = str(row.get("full_name") or "").lower()
+    description = str(row.get("description") or "").lower()
+    haystack = (
+        f"{name} {description}".replace("/", " ").replace("-", " ").replace("_", " ")
+    )
+    for token in haystack.split():
+        if token in {"mai", "маи"}:
+            return True
+        if not token.startswith(("mai", "маи")) and not token.endswith(("mai", "маи")):
+            continue
+        if any(bad in token for bad in ("maimai", "mail", "main")):
+            continue
+        if 3 < len(token) <= 12:
+            return True
+    # Шифр группы МАИ: M8O-110BV, М8О-211Б, m3o
+    return bool(re.search(r"[mм]\s*[1-9]\s*[oо]", name))
+
+
+
+
 # --- Извлечение и очистка текста ------------------------------------------------
 
 _TEACHER_LABEL_RE = re.compile(
@@ -373,6 +477,9 @@ def _process_file(
             raw_title = stem.replace("_", " ").replace("-", " ")
             safe_stem = privacy.sanitize_title(raw_title, owner_login=owner, repo_name=name)
             institute_number = privacy.extract_institute_number(path, clean_text[:2000])
+            if not institute_number:
+                # Нет шифра группы — пробуем код кафедры с титульника («Кафедра 402»).
+                institute_number = privacy.institute_from_department(clean_text[:5000])
             safe_filename = privacy.sanitize_filename(path, owner_login=owner, repo_name=name)
 
             classification = classify_material(
@@ -517,7 +624,7 @@ def collect_repos(api: GithubApi, config: dict[str, Any]) -> list[str]:
         return repos
 
     min_size = int(config.get("min_repo_size_kb", MIN_REPO_SIZE_KB))
-    max_found = int(config.get("max_search_repos", 10))
+    max_found = int(config.get("max_search_repos", 15))
     queries = config.get("search_queries") or list(DEFAULT_SEARCH_QUERIES)
     found = 0
     for query in queries:
@@ -534,6 +641,9 @@ def collect_repos(api: GithubApi, config: dict[str, Any]) -> list[str]:
                 continue
             if int(row.get("size") or 0) < min_size:
                 continue
+            # GitHub ищет по подстроке: «mai labs» приносит MainLoop.js и MailGen.ps1.
+            if not looks_like_mai(row):
+                continue
             full = repo_full_name(str(row.get("full_name") or ""))
             if not full or full.lower() in seen:
                 continue
@@ -541,6 +651,7 @@ def collect_repos(api: GithubApi, config: dict[str, Any]) -> list[str]:
             repos.append(full)
             found += 1
     return repos
+
 
 
 def run_github_source(
@@ -557,6 +668,7 @@ def run_github_source(
     try:
         ctx = _RunContext(settings, config, source_id=source_id, run_id=run_id)
         budget = max(1, int(settings.max_ingest_per_run))
+        cache = load_cache()
         with make_client(settings) as client:
             api = GithubApi(client, settings.tg_github_token)
             repos = collect_repos(api, config)
@@ -569,19 +681,43 @@ def run_github_source(
                 owner, _, name = full.partition("/")
                 if not owner or not name:
                     continue
-                meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
-                branch = str(meta.get("default_branch") or "master")
-                if int(meta.get("size") or 0) < int(
-                    config.get("min_repo_size_kb", MIN_REPO_SIZE_KB)
-                ):
-                    logger.info("[%s/%s] %s: репозиторий слишком мал — пропуск", index, len(repos), full)
-                    continue
-                tree_data = api.get_json(
-                    f"{GITHUB_API}/repos/{full}/git/trees/{branch}",
-                    params={"recursive": "1"},
-                ) or {}
-                files = select_files(tree_data.get("tree") or [], config)
-                logger.info("[%s/%s] %s: файлов к обработке %s", index, len(repos), full, len(files))
+
+                cached = cache.get(full) or {}
+                branch = str(cached.get("branch") or "")
+                files = cached.get("files")
+                if branch and isinstance(files, list):
+                    logger.info(
+                        "[%s/%s] %s: дерево из кэша (%s файлов)", index, len(repos), full, len(files)
+                    )
+                else:
+                    meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
+                    branch = str(meta.get("default_branch") or "master")
+                    if int(meta.get("size") or 0) < int(
+                        config.get("min_repo_size_kb", MIN_REPO_SIZE_KB)
+                    ):
+                        logger.info(
+                            "[%s/%s] %s: репозиторий слишком мал — пропуск",
+                            index,
+                            len(repos),
+                            full,
+                        )
+                        cache[full] = {"branch": branch, "files": [], "checked_at": time.time()}
+                        save_cache(cache)
+                        continue
+                    tree_data = api.get_json(
+                        f"{GITHUB_API}/repos/{full}/git/trees/{branch}",
+                        params={"recursive": "1"},
+                    ) or {}
+                    files = select_files(tree_data.get("tree") or [], config)
+                    cache[full] = {
+                        "branch": branch,
+                        "files": files,
+                        "checked_at": time.time(),
+                    }
+                    save_cache(cache)
+                    logger.info(
+                        "[%s/%s] %s: файлов к обработке %s", index, len(repos), full, len(files)
+                    )
                 stats.pages_changed += 1
                 for item in files:
                     if ingested >= budget:
@@ -592,6 +728,7 @@ def run_github_source(
                     # Вежливая пауза к raw.githubusercontent.com.
                     time.sleep(1.0)
                 logger.info("[%s/%s] %s: всего залито %s файлов", index, len(repos), full, ingested)
+
     except Exception as exc:  # noqa: BLE001 — источник не должен ронять ночь/сбор
         logger.exception("GitHub-сбор источника %s упал", source_id)
         status = "failed"

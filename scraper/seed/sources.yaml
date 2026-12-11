@@ -656,6 +656,40 @@ sources:
       skip_admin_documents: true
       default_institute: 9
 
+  # --- 10b. Библиографии кафедр (`*_book`): текст перечней пособий ------------
+  # Живая проверка 2026-12-12: страницы `avia/101_book/`, `engines/201_book/` и др.
+  # отдают HTTP 200, но БЕЗ прямых ссылок на файлы — это списки литературы.
+  # Забираем их как статьи (`knowledge_articles`): ИИ отвечает «что почитать».
+  - name: "МАИ — библиографии кафедр И1/И2/И4/И6/И7/И9 (текст)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: wiki_guide
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 24
+    allowed_domains: ["institutes.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/avia/101_book/"
+        - "https://institutes.mai.ru/avia/102_book/"
+        - "https://institutes.mai.ru/avia/106_book/"
+        - "https://institutes.mai.ru/engines/201_book/"
+        - "https://institutes.mai.ru/engines/202_book/"
+        - "https://institutes.mai.ru/engines/203_book/"
+        - "https://institutes.mai.ru/engines/204_book/"
+        - "https://institutes.mai.ru/engines/205_book/"
+        - "https://institutes.mai.ru/engines/208_book/"
+        - "https://institutes.mai.ru/radioelectronics/408_book/"
+        - "https://institutes.mai.ru/space/610_book/"
+        - "https://institutes.mai.ru/engineering/902_book/"
+        - "https://institutes.mai.ru/engineering/921_book/"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 0
+      verify_ssl: false
+      keep_trailing_slash: true
+
   # --- 11. Внешние открытые порталы (не МАИ-домены) --------------------------
   - name: "Кафедра 904 — инженерная графика (mai904.ru)"
     base_url: "https://mai904.ru/"
@@ -717,19 +751,41 @@ sources:
         - "tutkarma/mai_study"
         - "gosha20777/MAI"
         - "mr8bit/ml_lecture"
+        # найдены поиском GitHub API (Фаза 6.1)
+        - "denfad/LabsMAI"
+        - "Esillicher/MAI-projects"
+        - "DVDemon/mai_oop_examples_public"
+        - "DVDemon/mai_oop"
+        - "calculation-methods/M8O-408B-20"
+        - "calculation-methods/M8O-409B-20"
+        - "Diwan1337/MAI-M8O-110BV"
+        - "C4be/MAI-M8O-109CB-BD-2024-2025"
+        - "andreysk0304/sem2_mai_python_labs"
+        - "andreysk0304/ipr_labs_mai_2026"
+        - "MilenaFugutova/Python-MAI"
+        - "zggff/MAI_OS"
+        - "Lidne/BigDataConspects"
       search_repositories: true
       search_queries:
         - "МАИ лабораторные"
         - "МАИ конспекты"
+        - "МАИ методичка"
+        - "МАИ билеты"
+        - "МАИ лекции"
         - "М8О"
         - "М3О"
         - "М4О"
         - "М1О"
         - "М2О"
+        - "М5О"
         - "М6О"
+        - "М7О"
         - "mai-labs"
+        - "mai oop"
+        - "MAI M8O"
       min_repo_size_kb: 30
-      max_search_repos: 10
+      max_search_repos: 15
       min_file_kb: 1.5
       max_file_mb: 20
       max_files_per_repo: 40
+

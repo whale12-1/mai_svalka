@@ -496,8 +496,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_harvest.add_argument(
         "--ingest-budget",
         type=int,
-        default=25,
-        help="сколько файлов заливать за прогон одного источника (по умолчанию 25)",
+        default=80,
+        help="сколько файлов заливать за прогон одного источника (по умолчанию 80)",
     )
     p_harvest.add_argument(
         "--skip-github",

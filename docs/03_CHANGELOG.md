@@ -1,5 +1,37 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-12 — Фаза 6.1: расширение каталога источников и максимизация GitHub-сбора
+
+Ветка: `feature/scraper`. Миграций **нет**, образы не пересобирались, `hf_cache` не тронут,
+`.env` не изменялся. Применение: `restart scraper` (backend/worker в этой итерации не менялись,
+но прогонялись их тесты).
+
+### 1. Живая разведка площадок (без VPN, из контейнера, UA проекта, `verify=False`)
+
+| Площадка | Факт | Решение |
+|---|---|---|
+| `institutes.mai.ru/*/_book/` (И1, И2, И4, И6, И7, И9) | HTTP 200, но **0 ссылок на файлы** — это списки литературы | добавлены как **статьи** (`knowledge_articles`) |
+| `institutes.mai.ru/*/program/` (все 12) | HTTP 200, ведёт на `priem.mai.ru` / `mai.ru/common/program/` | не подключаем (не учебные файлы) |
+| `mai904.ru/literature.php` | HTTP 200, **53 прямые ссылки на файлы** | уже подключён |
+| `mai904.ru/tasks/` | HTTP **403** | не подключаем |
+| `strela.mai.ru/` | HTTP 200, файлов на главной нет; `/files/` → **403** | оставлен как есть (обход depth 1) |
+| `studfile.net/mai/` | HTTP 200, 223 страницы `/preview/<id>/`, кнопка скачивания рендерится **JS** | **не подключаем** (JS/регистрация, Playwright запрещён по RAM) |
+| `studizba.com/files/mai/` | HTTP 200, в HTML **нет карточек файлов** (JS-листинг) | **не подключаем** |
+| `mai-library.ru/` | HTTP 200 — лендинг мобильного приложения (favicon/css), файлов нет | **не подключаем** |
+| `faq8.ru/` | HTTP 200 — форум (`login.php`, `register.php`, `search.php`) | **не подключаем** |
+
+### 2. `github_mai`: больше репозиториев, кэш деревьев, привязка института
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/github_mai.py` | seed-репозиториев **5 → 18** (`denfad/LabsMAI`, `Esillicher/MAI-projects`, `DVDemon/mai_oop`, `DVDemon/mai_oop_examples_public`, `calculation-methods/M8O-408B-20/409B-20`, `Diwan1337/MAI-M8O-110BV`, `C4be/MAI-M8O-109CB-BD-2024-2025`, `andreysk0304/sem2_mai_python_labs`, `andreysk0304/ipr_labs_mai_2026`, `MilenaFugutova/Python-MAI`, `zggff/MAI_OS`, `Lidne/BigDataConspects`); запросов автопоиска **9 → 16** (`М1О`…`М7О`, «МАИ методичка/билеты/лекции», `mai oop`, `MAI M8O`); `max_search_repos` 10 → **15** |
+| `github_mai.py` | `looks_like_mai()` — отсев ложных срабатываний GitHub-поиска (`MainLoop.js`, `Start-MailGen.ps1`, `maimai-*`, `mail`/`main`), экономит квоту без токена |
+| `github_mai.py` | **кэш деревьев** `/tmp/github_mai_cache.json` (`SCRAPER_GH_CACHE`, TTL `SCRAPER_GH_CACHE_TTL_HOURS=72`): повторный прогон не тратит запросы API; запись атомарная (`tmp` + `os.replace`); пустые/мелкие репы тоже кэшируются |
+| `scraper/scraper/privacy.py` | **новое** `institute_from_department(text)` — институт по коду кафедры с титульника («Кафедра 402» → 4, «каф. 1101» → 11); используется в `github_mai`, когда шифра группы нет |
+| `scraper/seed/sources.yaml` | новый источник «МАИ — библиографии кафедр И1/И2/И4/И6/И7/И9 (текст)» (13 seed-URL, `save_articles: true`, `max_files_per_page: 0`); в `github_mai` обновлены seed-репы/запросы/`max_search_repos` |
+| `scraper/scraper/harvest.py`, `__main__.py` | бюджет ингеста на источник **25 → 80** (при `wait_for_worker_slot(max_processing=3)`) |
+| `scraper/tests/test_github_mai.py`, `tests/test_privacy.py` | +4 теста: `looks_like_mai` (в т.ч. ложные срабатывания), кэш (round-trip и просроченные записи), `institute_from_department` |
+
+
 ## 2026-12-11 — Фаза 6: массовый сбор материалов МАИ + строгая анонимизация студентов
 
 Ветка: `feature/scraper`. Миграций **нет** (признак студенческого источника — тег

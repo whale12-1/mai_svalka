@@ -29,7 +29,9 @@ logger = get_logger("harvest")
 #: Вежливая пауза между источниками (сек).
 SOURCE_PAUSE = 5.0
 #: Сколько файлов заливать за прогон одного источника.
-DEFAULT_INGEST_BUDGET = 25
+#: Фаза 6.1: 25 → 80. Очередь индексации держится ≤ 3 файлов (`wait_for_worker_slot`),
+#: поэтому `worker` не падает по OOM даже на больших PDF-пособиях.
+DEFAULT_INGEST_BUDGET = 80
 #: Сколько файлов `worker` может держать в работе одновременно.
 MAX_PROCESSING = 3
 #: Типы источников, из которых берутся именно учебные файлы.
@@ -163,4 +165,4 @@ def run_harvest(
 def main() -> int:
     """Точка входа для `python -m scraper.harvest` (дублирует CLI-команду)."""
     setup_logging()
-    return run_harvest(get_settings())
+    return run_harvest(get_settings(), ingest_budget=DEFAULT_INGEST_BUDGET)

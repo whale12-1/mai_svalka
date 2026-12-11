@@ -87,6 +87,52 @@
 5. **PDF из GitHub** не отдаются как PDF (нет PyMuPDF в `scraper`): пользователь получает `.md`
    с очищенным текстом. Для оригинального PDF нужна пересборка образа с PyMuPDF.
 
+### 0.-2.1 Фаза 6.1 — расширение каталога и максимизация GitHub-сбора (2026-12-12)
+
+Миграций нет, образы не пересобирались, `hf_cache` не тронут, `.env` не изменялся.
+Применение: `docker compose restart scraper`; тесты backend прогонялись отдельно.
+
+**Разведка открытых площадок (без VPN, из контейнера):**
+
+| Площадка | HTTP | Что внутри | Итог |
+|---|---|---|---|
+| `institutes.mai.ru/*/_book/` | 200 | списки литературы, **файлов нет** | добавлены как статьи |
+| `institutes.mai.ru/*/program/` (12) | 200 | редирект на `priem.mai.ru` | не подключаем |
+| `mai904.ru/literature.php` | 200 | **53 прямые ссылки на файлы** | подключён ранее |
+| `mai904.ru/tasks/` | 403 | — | не подключаем |
+| `strela.mai.ru/` | 200 | файлов на главной нет, `/files/` → 403 | оставлен как есть |
+| `studfile.net/mai/` | 200 | 223 карточки `/preview/<id>/`, скачивание через **JS** | **не подключаем** |
+| `studizba.com/files/mai/` | 200 | карточки файлов рендерятся JS | **не подключаем** |
+| `mai-library.ru/` | 200 | лендинг мобильного приложения | **не подключаем** |
+| `faq8.ru/` | 200 | форум (`login.php`/`register.php`) | **не подключаем** |
+
+**Что изменилось в коде:**
+1. `github_mai`: seed-репозиториев **5 → 18** (найдены через GitHub API: `denfad/LabsMAI`,
+   `Esillicher/MAI-projects`, `DVDemon/mai_oop[_examples_public]`, `calculation-methods/M8O-408B/409B-20`,
+   `Diwan1337/MAI-M8O-110BV`, `C4be/MAI-M8O-109CB-BD-2024-2025`, `andreysk0304/*`, `MilenaFugutova/Python-MAI`,
+   `zggff/MAI_OS`, `Lidne/BigDataConspects`), запросов автопоиска **9 → 16**, `max_search_repos` 10 → 15.
+2. **Кэш деревьев** `/tmp/github_mai_cache.json` (TTL 72 ч) — повторный прогон не тратит квоту API.
+3. **`looks_like_mai()`** — отсев мусора GitHub-поиска (`MainLoop.js`, `Start-MailGen.ps1`, `maimai-*`).
+4. **`privacy.institute_from_department()`** — институт по коду кафедры с титульника («Кафедра 402» → И4),
+   когда шифра группы нет.
+5. Бюджет `harvest-materials` **25 → 80** файлов на источник (очередь `worker` по-прежнему ≤ 3).
+6. Новый источник «МАИ — библиографии кафедр И1/И2/И4/И6/И7/И9 (текст)» (13 seed-URL, `save_articles`).
+
+**Проверки:** `pytest tests -q` (scraper) — **225 passed**; `python -m tests.test_privacy` (backend) —
+**OK (7)**; `python -m tests.test_api_smoke` (backend) — **РЕЗУЛЬТАТ: OK**.
+
+**Состояние библиотеки на момент отчёта:** материалов **93** (все `ready`), из них **38**
+`anonymous-source`; `knowledge_articles` — 25; `document_chunks` — 10 110.
+Материалы по институтам: И8 — 19, И9 — 26, И3 — 6, И7 — 5, И2 — 1 (остальные привязываются по мере
+сбора; часть GitHub-конспектов идёт без шифра группы и без кода кафедры).
+RAM: `scraper` 153 MiB / 512 MiB, `worker` 2.85 GiB, `backend` 632 MiB.
+Фоновый `harvest-materials` (бюджет 80) идёт без `Traceback`; GitHub-этап видит **33 репозитория**
+(18 seed + 15 из автопоиска) против 15 в Фазе 6, кэш деревьев `/tmp/github_mai_cache.json` создан
+(повторный прогон не тратит квоту API). Новых материалов в этом проходе пока 0 — сработал дедуп
+по sha256: библиотека уже содержала всё, что отдают эти страницы и репозитории.
+
+
+
 
 Дата снимка: **2026-12-11** (ветка `feature/scraper`, коммиты не делались).
 

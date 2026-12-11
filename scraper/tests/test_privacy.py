@@ -12,6 +12,7 @@ from scraper.privacy import (
     docx_text,
     extract_institute_number,
     has_useful_text,
+    institute_from_department,
     is_anonymous_source,
     neutral_description,
     pdf_text,
@@ -102,6 +103,15 @@ def test_institute_number_from_group_code() -> None:
     assert extract_institute_number("ЛР3_Сидоров_М3О-205Б-24.pdf") == 3
     assert extract_institute_number("нет шифра") is None
     assert extract_institute_number(None, "") is None
+
+
+def test_institute_from_department_code() -> None:
+    assert institute_from_department("Кафедра 402: схемотехника") == 4
+    assert institute_from_department("каф. 610 (проектирование)") == 6
+    assert institute_from_department("Кафедра № 902, сопромат") == 9
+    assert institute_from_department("Кафедра 1101 — И11") == 11
+    assert institute_from_department("без кода кафедры") is None
+
 
 
 def test_useful_text_gate_skips_scans() -> None:

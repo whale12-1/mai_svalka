@@ -467,14 +467,23 @@ docker compose exec scraper tail -f /tmp/overnight.log
   allowed_domains: ["github.com", "raw.githubusercontent.com", "api.github.com"]
   config_json:
     anonymize_student_content: true
-    seed_repos: ["vitosotdihaet/mai-labs", "vitosotdihaet/mai-oop-labs", "tutkarma/mai_study",
-                 "gosha20777/MAI", "mr8bit/ml_lecture"]
-    search_repositories: true      # автопоиск по «МАИ лабораторные», «М8О», «mai-labs»…
+    seed_repos: [18 подтверждённых репозиториев — см. `DEFAULT_SEED_REPOS`]
+    search_repositories: true      # 16 запросов: «МАИ лабораторные/методичка/билеты/лекции», М1О…М7О, mai oop, MAI M8O
+    max_search_repos: 15           # отсев ложных срабатываний через looks_like_mai()
     min_repo_size_kb: 30           # отсев пустышек и форков
     min_file_kb: 1.5
     max_file_mb: 20
     max_files_per_repo: 40
 ```
+
+**Кэш деревьев** (`SCRAPER_GH_CACHE=/tmp/github_mai_cache.json`, TTL 72 ч): без токена GitHub
+даёт 60 запросов/час, поэтому дерево каждого проверенного репозитория сохраняется
+(`branch`, отобранные `files`, `checked_at`) и повторный прогон не тратит квоту.
+**Фильтр `looks_like_mai()`** отбрасывает `MainLoop.js`, `Start-MailGen.ps1`, `maimai-*`:
+GitHub ищет по подстроке и без фильтра половина выдачи — мусор.
+`institute_from_department()` привязывает материал к институту по коду кафедры с титульника
+(«Кафедра 402» → И4), когда шифра группы в файле нет.
+
 
 Порядок работы: `/repos/{o}/{r}` → `/git/trees/{branch}?recursive=1` → отбор `.pdf/.docx/.md/.txt`
 (1.5 КБ–20 МБ, без `node_modules`/`.github`/тестов/логов/LICENSE/README) → скачивание с
@@ -498,7 +507,8 @@ docker compose exec scraper python -m scraper harvest-materials --skip-github --
 ```
 
 * порядок: кафедры МАИ (`files.mai.ru` + `institutes.mai.ru`) → `mai904.ru`/`strela.mai.ru` → `github_mai`;
-* бюджет **25** файлов на источник (`--ingest-budget`);
+* бюджет **80** файлов на источник (`--ingest-budget`, Фаза 6.1: было 25 — при очереди ≤ 3 файла
+  это безопасно и даёт заметный прирост за один проход);
 * перед каждым файлом и между источниками — `wait_for_worker_slot()`: пока
   `materials.status='processing'` ≥ `SCRAPER_MAX_PROCESSING_MATERIALS` (деф. 3), пауза 7 с
   (максимум 15 минут на файл);
@@ -520,7 +530,8 @@ docker compose exec scraper python -m scraper harvest-materials --skip-github --
 | Симптом | Что смотреть |
 |---|---|
 | материал из GitHub не появился | `skipped_empty_or_scan_pdf` / `skipped_duplicate` / `skipped_tiny_file` в логе прогона |
-| `GitHub API: лимит исчерпан` | задать `GITHUB_TOKEN` (60 → 5000 запросов/час) |
+| `GitHub API: лимит исчерпан` | задать `GITHUB_TOKEN` (60 → 5000 запросов/час); повторный прогон берёт деревья из `/tmp/github_mai_cache.json` |
+| в выдаче поиска мусор (`MainLoop.js`, `MailGen`) | это отсекает `looks_like_mai()`; проверить `tests/test_github_mai.py::test_looks_like_mai_filters_foreign_repos` |
 | материалы висят в `processing` | `docker compose logs worker --tail 50`; `SELECT count(*) FROM materials WHERE status='processing'` |
 | в чанках остались ФИО | `docker compose logs worker | grep обезличен`; тег `anonymous-source` должен быть в `materials.tags` |
 | `skipped_duplicate` на всех файлах | дедуп по sha256 контента — так и должно быть при повторном прогоне |

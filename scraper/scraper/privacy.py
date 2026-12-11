@@ -56,6 +56,25 @@ def extract_institute_number(*values: str | None) -> int | None:
     return None
 
 
+#: Код кафедры в тексте: «Кафедра 402», «каф. 610», «кафедры № 902».
+_DEPARTMENT_RE = re.compile(r"(?:кафедр[аы]|каф\.)\s*№?\s*(\d{3,4})", re.IGNORECASE)
+
+
+def institute_from_department(text: str | None) -> int | None:
+    """Номер института по коду кафедры из текста (`402` → 4, `1101` → 11).
+
+    Нужен для студенческих конспектов без шифра группы: на титульнике часто
+    написано «Кафедра 402», и материал можно привязать к дереву знаний.
+    """
+    match = _DEPARTMENT_RE.search(str(text or ""))
+    if not match:
+        return None
+    code = match.group(1)
+    number = int(code[:1]) if len(code) == 3 else int(code[:2])
+    return number if 1 <= number <= 12 else None
+
+
+
 # --- Шаблоны персональных данных ------------------------------------------------
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -421,6 +440,7 @@ __all__ = [
     "docx_text",
     "extract_institute_number",
     "has_useful_text",
+    "institute_from_department",
     "is_anonymous_source",
     "looks_like_person",
     "neutral_description",
