@@ -250,7 +250,6 @@ def deepseek_chat_sync(
             if response.status_code >= 400:
                 raise _status_error(response.status_code)
 
-            _log_provider_once()
             return _extract_content(response)
 
     raise LLMUnavailable("DeepSeek недоступен")
@@ -630,9 +629,18 @@ def chat_sync(
     *,
     temperature: float = 0.0,
     json_mode: bool = False,
+    providers: list[str] | None = None,
 ) -> str:
-    """Синхронный вариант `chat` для Celery worker (GigaChat под `threading.Lock`)."""
-    chain = provider_chain()
+    """Синхронный вариант `chat` для Celery worker (GigaChat под `threading.Lock`).
+
+    `providers` — явный список провайдеров (override цепочки). Нужен фоновым
+    задачам, которые НЕ должны тратить платный DeepSeek: `extract_metadata_sync`
+    в `worker` вызывает GigaChat (`WORKER_LLM_PROVIDER=gigachat`).
+    """
+    if providers is not None:
+        chain = [name for name in providers if name in PROVIDERS]
+    else:
+        chain = provider_chain()
     if not chain:
         raise LLMUnavailable("LLM отключён: LLM_PROVIDER=stub или провайдер не задан")
     primary = chain[0]

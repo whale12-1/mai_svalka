@@ -32,6 +32,7 @@ from . import storage
 from .ai_service import extract_metadata_sync, get_embeddings
 from .config import settings
 from .services import extractors
+from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.privacy import is_anonymous_material, sanitize_text
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,7 @@ def _index_text(
     note: str | None = None,
     *,
     anonymous: bool = False,
+    skip_metadata_llm: bool = False,
 ) -> None:
     """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`."""
     extracted_text = extractors.clean_extracted_text(extracted_text)
@@ -158,8 +160,19 @@ def _index_text(
         update_status(material_id, "failed", extractors.NO_TEXT_NOTE)
         return
 
-    logger.info("Анализ метаданных для материала %s...", material_id)
-    ai_meta = extract_metadata_sync(extracted_text)
+    if skip_metadata_llm:
+        # Материалы scraper уже классифицированы на бесплатном GigaChat, а
+        # anonymous-source вообще не использует teacher из LLM. Платный DeepSeek
+        # в фоне не вызываем никогда (см. app/services/metadata_policy.py).
+        logger.info(
+            "Материал %s: метаданные заданы scraper — LLM не вызывается", material_id
+        )
+        ai_meta: dict = {}
+    else:
+        logger.info("Анализ метаданных для материала %s...", material_id)
+        ai_meta = extract_metadata_sync(
+            extracted_text, provider=metadata_provider(settings.worker_llm_provider)
+        )
     ai_title = ai_meta.get("title", "")
     ai_disc = ai_meta.get("discipline", "")
     # Для студенческого архива преподавателя из LLM не берём: модель легко
@@ -243,7 +256,9 @@ def _process(material_id: int, storage_key: str) -> None:
     update_status(material_id, "processing")
 
     try:
-        anonymous = is_anonymous_material(_material_tags(material_id))
+        tags = _material_tags(material_id)
+        anonymous = is_anonymous_material(tags)
+        skip_llm = should_skip_metadata_llm(tags)
         data = _download(storage_key)
         kind = extractors.detect_kind(storage_key, None, data)
 
@@ -263,7 +278,14 @@ def _process(material_id: int, storage_key: str) -> None:
         else:
             extracted_text, note = extractors.extract_text(kind, data)
 
-        _index_text(material_id, storage_key, extracted_text, note, anonymous=anonymous)
+        _index_text(
+            material_id,
+            storage_key,
+            extracted_text,
+            note,
+            anonymous=anonymous,
+            skip_metadata_llm=skip_llm,
+        )
 
     except Exception as exc:  # noqa: BLE001 — статус обязан отражать любую ошибку
         logger.exception("Ошибка обработки материала %s (файл %s)", material_id, storage_key)

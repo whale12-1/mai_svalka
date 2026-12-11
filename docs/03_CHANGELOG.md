@@ -1,5 +1,38 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-12 — Хотфикс worker: `NameError: _log_provider_once` + платный DeepSeek в фоне
+
+Ветка: `feature/scraper`. Миграций нет, `.env` не изменялся (в `.env.example` добавлен
+`WORKER_LLM_PROVIDER=gigachat`), образы не пересобирались, `hf_cache` не тронут.
+Применение: `docker compose restart backend worker` (scraper/scraper-код не менялся).
+
+### Причины (по логам `worker`)
+1. `llm_client.deepseek_chat_sync()` вызывал **несуществующую** `_log_provider_once()` уже
+   ПОСЛЕ успешного `200 OK` → `NameError`, метаданные терялись на каждом файле.
+2. Фоновое извлечение метаданных шло по общей цепочке `LLM_PROVIDER=deepseek` → платный
+   DeepSeek дёргался на материалах, которые `scraper` уже классифицировал бесплатным GigaChat.
+
+### Что исправлено
+| Файл | Что именно |
+|---|---|
+| `backend/app/llm_client.py` | удалён вызов несуществующей `_log_provider_once()`; `chat_sync(..., providers=[...])` — явный override цепочки провайдеров |
+| `backend/app/services/metadata_policy.py` | **новый**: `should_skip_metadata_llm(tags)` (материалы `scraper` и `anonymous-source` LLM не требуют) + `metadata_provider()` (по умолчанию и при любой опечатке — `gigachat`, DeepSeek в фоне невозможен) |
+| `backend/app/worker.py` | `_index_text(..., skip_metadata_llm=)`: для материалов scraper/anonymous LLM **не вызывается вообще**; для остальных — `extract_metadata_sync(provider=WORKER_LLM_PROVIDER)` |
+| `backend/app/ai_service.py` | `extract_metadata_sync(text, *, provider=None)` → `chat_sync(providers=[provider])`; `print` ошибок заменён на `logger.warning` |
+| `backend/app/config.py` | `worker_llm_provider: str = "gigachat"` (`WORKER_LLM_PROVIDER`) |
+| `backend/tests/test_worker_llm.py` | **новый**: 6 проверок — нет `NameError` в `deepseek_chat_sync`, `chat_sync` не зовёт DeepSeek при `providers=["gigachat"]`, пропуск LLM для `scraper`/`anonymous-source`, `metadata_provider()` никогда не отдаёт DeepSeek, `extract_metadata_sync` передаёт провайдера, `worker._index_text` с флагом пропуска не вызывает LLM |
+| `.env.example` | комментарий + `WORKER_LLM_PROVIDER=gigachat` |
+
+### Проверки
+| Проверка | Результат |
+|---|---|
+| `python -m tests.test_worker_llm` | **ИТОГ: OK (6 проверок)** |
+| `python -m tests.test_privacy` | **ИТОГ: OK (7 проверок)** |
+| `python -m tests.test_api_smoke` | **РЕЗУЛЬТАТ: OK** |
+| Переобработка scraper-материала #30 (`POST /materials/30/reprocess`) | лог: «студенческий архив — текст обезличен», «**метаданные заданы scraper — LLM не вызывается**», задача `succeeded` за 7.3 с |
+| Последнее упоминание `api.deepseek.com` / `_log_provider_once` в логах worker | **10:49:17** — до рестарта (10:53:26); после рестарта новых нет |
+
+
 ## 2026-12-12 — Фаза 6.1: расширение каталога источников и максимизация GitHub-сбора
 
 Ветка: `feature/scraper`. Миграций **нет**, образы не пересобирались, `hf_cache` не тронут,

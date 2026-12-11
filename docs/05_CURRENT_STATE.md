@@ -1,5 +1,33 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-3 Хотфикс worker: `NameError: _log_provider_once` и платный DeepSeek в фоне (2026-12-12)
+
+Применение: `docker compose restart backend worker` (код scraper не менялся). `.env` не тронут
+(в `.env.example` добавлен `WORKER_LLM_PROVIDER=gigachat`), образы не пересобирались.
+
+**Было (по логам `worker`):** на каждом индексируемом файле — `POST https://api.deepseek.com/chat/completions 200 OK`,
+сразу за ним `WARNING Ошибка извлечения метаданных: name '_log_provider_once' is not defined`.
+То есть платный DeepSeek дёргался на материалах, уже классифицированных `scraper` бесплатным
+GigaChat, а извлечённые метаданные всё равно терялись из-за `NameError`.
+
+**Стало:**
+1. `llm_client.deepseek_chat_sync` больше не вызывает несуществующую `_log_provider_once`
+   (метаданные не теряются, если DeepSeek всё же выбран явно).
+2. `backend/app/services/metadata_policy.py`: `should_skip_metadata_llm(tags)` — материалы с тегом
+   `scraper` или `anonymous-source` **не требуют LLM** (метаданные пришли при ингесте, а `teacher`
+   для студенческих архивов всё равно игнорируется).
+3. Для остальных (пользовательские загрузки) `worker` использует **GigaChat**
+   (`WORKER_LLM_PROVIDER=gigachat`); `metadata_provider()` при любом некорректном значении
+   возвращает `gigachat`, поэтому DeepSeek в фоне невозможен.
+4. `chat_sync(..., providers=[...])` — явный override цепочки провайдеров.
+
+**Проверки:** `tests.test_worker_llm` — **OK (6 проверок)**; `test_privacy` — **OK (7)**;
+`test_api_smoke` — **OK**. Переобработка материала #30: в логе
+«студенческий архив — текст обезличен», «метаданные заданы scraper — LLM не вызывается»,
+задача `succeeded` за 7.3 с. Последнее упоминание `api.deepseek.com` — **10:49:17**, до рестарта
+(10:53:26); после рестарта новых нет.
+
+
 ## 0.-2 Фаза 6 — материалы МАИ, `files.mai.ru`, GitHub-архивы и анонимизация студентов (2026-12-11)
 
 Миграций **нет**: признак студенческого источника — тег `anonymous-source` в `materials.tags`

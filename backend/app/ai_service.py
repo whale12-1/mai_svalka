@@ -1,9 +1,12 @@
 import difflib
 import json
+import logging
 
 from sentence_transformers import SentenceTransformer, CrossEncoder
 
 from .llm_client import chat, chat_sync
+
+logger = logging.getLogger(__name__)
 # --- 1. Локальная модель для эмбеддингов ---
 # Загружаем легкую (34M) модель, которая отлично понимает русский язык
 print("Загрузка модели эмбеддингов USER-bge-m3...")
@@ -148,8 +151,12 @@ ALLOWED_DISCIPLINES = [
     "Другое" # Если предмет не подходит ни под одну категорию
 ]
 
-def extract_metadata_sync(text: str) -> dict:
-    """Синхронный путь (Celery worker): DeepSeek через httpx.Client, резерв — GigaChat."""
+def extract_metadata_sync(text: str, *, provider: str | None = None) -> dict:
+    """Синхронный путь (Celery worker): метаданные документа.
+
+    `provider` — явный провайдер (`gigachat` по умолчанию из `WORKER_LLM_PROVIDER`):
+    фоновый массовый сбор не должен расходовать платный DeepSeek.
+    """
     # Формируем список для промпта
     disciplines_str = "\n".join([f"- {d}" for d in ALLOWED_DISCIPLINES])
 
@@ -163,9 +170,12 @@ def extract_metadata_sync(text: str) -> dict:
         f"Если ни один предмет не подходит, выбери 'Другое'. Не придумывай свои названия!\n\n"
         f"Текст:\n{text[:3000]}"
     )
-    
+
     try:
-        content_str = chat_sync([{"role": "user", "content": prompt}], temperature=0.0)
+        providers = [provider] if provider else None
+        content_str = chat_sync(
+            [{"role": "user", "content": prompt}], temperature=0.0, providers=providers
+        )
 
         data = {}
         for line in content_str.split('\n'):
@@ -199,5 +209,5 @@ def extract_metadata_sync(text: str) -> dict:
         print(f"DEBUG: ИИ извлек метаданные: {data}")
         return data
     except Exception as e:
-        print(f"Ошибка извлечения метаданных: {e}")
+        logger.warning("Ошибка извлечения метаданных (worker): %s", e)
         return {}

@@ -168,6 +168,7 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 | `SCRAPER_PROFILE_BATCH` | 2 | сколько досье обновлять за тик |
 | `SCRAPER_ALLOW_LOCAL_DOMAINS` | false | разрешить localhost (только selftest) |
 | `ADMIN_API_TOKEN` (backend) | пусто | включает проверку `X-Admin-Token` |
+| `WORKER_LLM_PROVIDER` (backend/worker) | `gigachat` | провайдер фонового извлечения метаданных в `worker`. DeepSeek в фоне **не используется никогда** (только пользовательский чат): материалы `scraper`/`anonymous-source` LLM вообще не требуют |
 | `TG_COLLECTOR_ENABLED` | false | включает Telegram-сборщик (без него сервис ждёт настройки) |
 | `TG_API_ID` / `TG_API_HASH` | 0 / — | ключи приложения Telegram (my.telegram.org) |
 | `TG_SESSION_STRING` | — | StringSession; получить: `python -m scraper tg login` |

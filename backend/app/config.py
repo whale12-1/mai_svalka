@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     # Circuit-breaker: сколько секунд пропускать провайдера после «жёсткой» ошибки
     # (402 «кончились средства», 401/403 «битый ключ»). Транзиентные ошибки — не дольше 30 с.
     llm_cooldown_seconds: float = 300.0
+    # Провайдер для фонового извлечения метаданных в `worker`: по умолчанию бесплатный
+    # GigaChat, чтобы массовый сбор материалов не тратил баланс платного DeepSeek.
+    # DeepSeek остаётся только для пользовательских ответов чата на сайте.
+    worker_llm_provider: str = "gigachat"
 
     deepseek_api_key: str | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
